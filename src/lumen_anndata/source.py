@@ -70,6 +70,12 @@ class AnnDataSource(DuckDBSource):
 
     _opened = {}  # Track files: {filename: (adata_object, is_temporary)}
 
+    # The files each live session has opened, by session id. A file opened
+    # outside a session (e.g. when a server starts) is shared by every session
+    # and stays open for the life of the process.
+    _session_files: dict[str, set[str]] = {}
+    _process_files: set[str] = set()
+
     def __init__(self, **params: Any):
         """Initialize AnnDataSource from an AnnData object or file path."""
         connection = params.pop('_connection', None)
@@ -108,7 +114,7 @@ class AnnDataSource(DuckDBSource):
             table: f"SELECT * FROM {table}" for table in self._component_registry.keys()
         })
         if not self.uploaded_filename:
-            pn.state.on_session_destroyed(self._cleanup_temp_files)
+            self._track_session_file(self._lumen_filename)
 
     def _prepare_obs_var_tables(self, adata: AnnData | None = None) -> dict[str, pd.DataFrame]:
         """Prepare obs and var tables with ID columns for SQL registration.
@@ -178,6 +184,8 @@ class AnnDataSource(DuckDBSource):
             else:
                 self._adata_store = ad.read_h5ad(adata_path)
             self._opened[adata_path] = (self._adata_store, is_temp)
+            if pn.state.curdoc is None or pn.state.curdoc.session_context is None:
+                self._process_files.add(adata_path)
         self._lumen_filename = adata_path
 
     def _create_temp_file(self, adata: AnnData) -> str:
@@ -208,16 +216,26 @@ class AnnDataSource(DuckDBSource):
         return filename
 
     @classmethod
+    def _track_session_file(cls, filename: str) -> None:
+        """Record that the current session uses *filename*, so it is released when the session ends."""
+        session = pn.state.curdoc.session_context if pn.state.curdoc else None
+        if session is None:
+            return
+        files = cls._session_files.get(session.id)
+        if files is None:
+            files = cls._session_files[session.id] = set()
+            pn.state.on_session_destroyed(cls._cleanup_temp_files)
+        files.add(filename)
+
+    @classmethod
     def _cleanup_temp_files(cls, session_context):
-        """Clean up all temporary files when session is destroyed."""
-        # Create a list of items to avoid modifying dictionary during iteration
-        items_to_process = list(cls._opened.items())
-        for filename, (_, is_temp) in items_to_process:
-            if not is_temp:
-                cls._opened.pop(filename, None)
-                continue
-            Path(filename).unlink(missing_ok=True)
-            cls._opened.pop(filename, None)
+        """Release the files a destroyed session opened that no other session or the process still uses."""
+        files = cls._session_files.pop(session_context.id, set())
+        in_use = cls._process_files.union(*cls._session_files.values())
+        for filename in files - in_use:
+            entry = cls._opened.pop(filename, None)
+            if entry is not None and entry[1]:
+                Path(filename).unlink(missing_ok=True)
 
     @staticmethod
     def _get_adata_slice_labels(

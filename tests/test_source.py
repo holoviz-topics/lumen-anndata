@@ -526,3 +526,60 @@ def test_obs_sub():
     assert len(source.get("obs")) == 2
 
     assert len(source.create_sql_expr_source({"obs_sub": "select n_genes from obs limit 5"}).get("obs_sub")) == 2
+
+
+@pytest.fixture
+def session_files(tmp_path, monkeypatch):
+    """Isolate the class-wide file tracking and write temporary files under tmp_path."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(AnnDataSource, "_opened", {})
+    monkeypatch.setattr(AnnDataSource, "_session_files", {}, raising=False)
+    monkeypatch.setattr(AnnDataSource, "_process_files", set(), raising=False)
+
+
+def _session_doc(session_id):
+    from types import SimpleNamespace
+
+    from bokeh.document import Document
+
+    doc = Document()
+    context = SimpleNamespace(id=session_id)
+    doc._session_context = lambda: context
+    return doc, context
+
+
+def test_ending_a_session_keeps_the_file_a_server_opened(session_files, fixed_sample_anndata):
+    from panel.io.state import set_curdoc
+
+    server_source = AnnDataSource(adata=fixed_sample_anndata)
+    filename = server_source._lumen_filename
+    doc, context = _session_doc("a")
+    with set_curdoc(doc):
+        AnnDataSource(adata=filename)
+    assert doc.session_destroyed_callbacks
+
+    AnnDataSource._cleanup_temp_files(context)
+
+    assert filename in AnnDataSource._opened
+    assert AnnDataSource(adata=filename)._adata_store is fixed_sample_anndata
+
+
+def test_a_session_file_is_released_when_its_last_session_ends(session_files, fixed_sample_anndata):
+    from pathlib import Path
+
+    from panel.io.state import set_curdoc
+
+    doc_a, context_a = _session_doc("a")
+    doc_b, context_b = _session_doc("b")
+    with set_curdoc(doc_a):
+        filename = AnnDataSource(adata=fixed_sample_anndata)._lumen_filename
+    with set_curdoc(doc_b):
+        AnnDataSource(adata=filename)
+
+    AnnDataSource._cleanup_temp_files(context_a)
+    assert filename in AnnDataSource._opened
+    assert Path(filename).exists()
+
+    AnnDataSource._cleanup_temp_files(context_b)
+    assert filename not in AnnDataSource._opened
+    assert not Path(filename).exists()
