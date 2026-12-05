@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import tempfile
+import threading
 
 from copy import deepcopy
 from pathlib import Path
@@ -15,6 +17,7 @@ import numpy as np
 import pandas as pd
 import panel as pn
 import param
+import pyarrow as pa
 
 from anndata import AnnData
 from lumen.config import config
@@ -27,6 +30,9 @@ from sqlglot.expressions import Table
 
 ComponentInfo = dict[str, Union[Any, str, bool, None, pd.DataFrame, np.ndarray]]
 ComponentRegistry = dict[str, ComponentInfo]
+
+# Cell id tables registered on one connection, kept for the latest selections only.
+MAX_ID_TABLES = 16
 
 
 class AnnDataSource(DuckDBSource):
@@ -52,6 +58,12 @@ class AnnDataSource(DuckDBSource):
     )
 
     filter_in_sql = param.Boolean(default=True, doc="Whether to apply filters in SQL or in-memory.")
+
+    sticky_selection = param.Boolean(default=True, doc="""
+        Whether a query of obs or var narrows every later query of the
+        source to the cells or genes it returned, as a chat conversation
+        narrows its data step by step. Turn it off where several views
+        share the source and must not narrow each other, as in FlowDash.""")
 
     operations = param.HookList(default=[], doc="""
         Operations to apply to the AnnData object
@@ -82,27 +94,31 @@ class AnnDataSource(DuckDBSource):
         self._materialized_tables = params.pop('_materialized_tables', [])
         self._obs_ids_selected = params.pop('_obs_ids_selected', None)
         self._var_ids_selected = params.pop('_var_ids_selected', None)
+        # The AnnData object each component on the connection was registered from, and the
+        # lock registering them, shared by the sources reusing the connection: each component
+        # is copied in once, and concurrent readers wait for that copy rather than each
+        # re-copying it, which deadlocks DuckDB.
+        registrations = params.pop('_registrations', None)
+        self._registrations = registrations if connection and registrations else (threading.RLock(), {})
         self._lumen_filename = None
         self._prepare_adata(adata)
 
-        initial_mirrors = {}
-        if self._adata_store:
+        if self._adata_store and not self._component_registry:
             # Build registry only if not already provided (e.g., from create_sql_expr_source)
-            if not self._component_registry:
-                self._component_registry = self._build_component_registry_map()
+            self._component_registry = self._build_component_registry_map()
 
-            # Prepare obs and var tables using utility method
-            initial_mirrors = self._prepare_obs_var_tables()
-
-        params["mirrors"] = initial_mirrors
+        # obs and var are registered below, once per connection, rather than mirrored by
+        # every source deriving this one.
+        params["mirrors"] = {}
         if connection:
             params['_connection'] = connection
         super().__init__(**params)
         if self.tables is None:
             self.tables = {}
 
-        if self._adata_store and self.connection and initial_mirrors:
-            self._register_tables(initial_mirrors)
+        if self._adata_store and self.connection:
+            for table in ("obs", "var"):
+                self._ensure_table_materialized(table)
 
         self.tables.update({
             table: f"SELECT * FROM {table}" for table in self._component_registry.keys()
@@ -145,9 +161,12 @@ class AnnDataSource(DuckDBSource):
         tables : dict[str, pd.DataFrame]
             Dictionary mapping table names to DataFrames to register.
         """
+        lock, registered = self._registrations
         for table_name, df in tables.items():
             try:
-                self.connection.from_df(df).to_view(table_name, replace=True)
+                with lock:
+                    self.connection.from_df(df).to_view(table_name, replace=True)
+                    registered[table_name] = self._adata_store
             except Exception as e:
                 self.param.warning(f"Failed to register table '{table_name}' with DuckDB: {e}")
 
@@ -337,8 +356,23 @@ class AnnDataSource(DuckDBSource):
             if table_name not in self.get_tables():
                 raise ValueError(f"Table '{table_name}' is not a known AnnData component or predefined table.")
             return
+        lock, registered = self._registrations
+        with lock:
+            self._materialize_component(table_name, registered)
 
-        df = self._convert_component_to_sql_df(table_name)
+    def _materialize_component(self, table_name: str, registered: dict[str, Any]):
+        if registered.get(table_name) is self._adata_store:
+            # A source sharing the connection already registered it.
+            if table_name not in self._materialized_tables:
+                self._materialized_tables.append(table_name)
+            if table_name not in self.tables:
+                self.tables[table_name] = f"SELECT * FROM {table_name}"
+            return
+        if table_name in ("obs", "var"):
+            df = getattr(self._adata_store, table_name).copy()
+            df[f"{table_name}_id"] = df.index.astype(str).values
+        else:
+            df = self._convert_component_to_sql_df(table_name)
         if df is not None:
             try:
                 self._register_tables({table_name: df})
@@ -353,6 +387,30 @@ class AnnDataSource(DuckDBSource):
         else:
             # Let subsequent SQL query fail if the table is truly needed and couldn't be made.
             self.param.warning(f"Component '{table_name}' conversion to DataFrame failed; cannot materialize for SQL.")
+
+    def ids_table(self, ids: list[str], dim: Literal["obs", "var"] = "obs") -> str:
+        """
+        The name of a table on the connection whose ``<dim>_id`` column
+        holds ``ids``, for a query to select those cells or genes without
+        spelling them out. Each set of ids is registered once, as an Arrow
+        table DuckDB reads in place, and shared by every source reusing the
+        connection; only the latest MAX_ID_TABLES stay registered.
+        """
+        key = hashlib.sha1("\0".join(ids).encode()).hexdigest()[:16]
+        name = f"_{dim}_ids_{key}"
+        lock, registered = self._registrations
+        with lock:
+            if name in registered:
+                registered[name] = registered.pop(name)
+                return name
+            table = pa.table({f"{dim}_id": pa.array(ids, type=pa.string())})
+            self.connection.from_arrow(table).to_view(name, replace=True)
+            registered[name] = table
+            stale = [t for t in registered if t.startswith(("_obs_ids_", "_var_ids_"))][:-MAX_ID_TABLES]
+            for old in stale:
+                del registered[old]
+                self.connection.execute(f'DROP VIEW IF EXISTS "{old}"')
+        return name
 
     def _has_column_in_sql_table(self, table_name: str, column_name: str) -> bool:
         """Check if a materialized SQL table has a specific column."""
@@ -627,6 +685,8 @@ class AnnDataSource(DuckDBSource):
             return self._get_as_anndata(query, table)
 
         df_result = self._get_as_dataframe(table, query, sql_transforms)
+        if not self.sticky_selection:
+            return df_result
         if table == "obs" and "obs_id" in df_result.columns:
             self._obs_ids_selected = df_result["obs_id"].unique()
         elif table == "var" and "var_id" in df_result.columns:
@@ -691,6 +751,11 @@ class AnnDataSource(DuckDBSource):
         # Reuse connection unless it has changed OR we have a new AnnData object
         if 'uri' not in kwargs and 'initializers' not in kwargs and adata is None:
             params['_connection'] = self._connection
+            params['_registrations'] = self._registrations
+        if adata is None:
+            # The file this source opened, so the new one reuses its AnnData object rather
+            # than writing an in-memory one to another temporary file.
+            params['adata'] = self._lumen_filename
 
         sql_expr_tables = {
             table: sql_expr for table, sql_expr in tables.items()
