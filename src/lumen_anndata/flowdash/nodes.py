@@ -37,12 +37,17 @@ MANIFOLD_MAP_ID = "AnnData/manifold_map"
 LEIDEN_ID = "AnnData/leiden"
 TRACKSPLOT_ID = "AnnData/tracksplot"
 CLUSTERMAP_ID = "AnnData/clustermap"
+EMBEDDING_FIGURE_ID = "AnnData/embedding_figure"
 
 # The table of a manifold map's selected cells in the source it outputs.
 SELECTION_TABLE = "selected_cells"
 
 # A clustermap clusters every cell it is given; past this many it is too slow to be useful.
 CLUSTERMAP_MAX_CELLS = 20_000
+
+# Width of an exported figure in inches, and its resolution.
+EXPORT_WIDTH = 7.5
+EXPORT_DPI = 200
 
 # The output port of each node that carries a pipeline, for Lumen's agent tools.
 PIPELINE_PORTS = {MANIFOLD_MAP_ID: "selected", LEIDEN_ID: "clustered"}
@@ -282,6 +287,30 @@ class ManifoldMapNode(AnnDataNode):
         view, adata = self._object, self._adata_shown
         return f"{adata.n_obs:,} cells on {view.reduction}, coloured by {view.color_by}"
 
+    def __export__(self, ctx):
+        """The map as it is now, datashaded to a static PNG, as an export cannot run Bokeh."""
+        from panel_flowdash.export import Chart
+
+        from . import static
+
+        view, adata = self._object, self._adata_shown
+        if view is None or adata is None:
+            return None
+        label = view.get_reduction_label(view.reduction)
+        dims = (view._dim_index(label, view.x_axis), view._dim_index(label, view.y_axis))
+        size = (EXPORT_WIDTH, EXPORT_WIDTH * 0.66)
+        if view.color_by_dim == "obs":
+            palette = view.colormap if isinstance(view.colormap, (list, tuple)) else None
+            figure = static.category_figure(
+                adata, view.reduction, view.color_by, palette=palette, dims=dims, size=size,
+                dpi=EXPORT_DPI, theme="light",
+            )
+        else:
+            figure = static.values_figure(
+                adata, view.reduction, [view.color_by], dims=dims, size=size, dpi=EXPORT_DPI, theme="light",
+            )
+        return Chart(png=static.png(figure), node=ctx.node)
+
 
 @register(
     component=True, page=False, title="AnnData Leiden clustering", icon="hub", tags=["transform"],
@@ -478,9 +507,104 @@ class ClustermapNode(AnnDataNode):
         return f"Clustermap of {self._cells:,} cells"
 
 
+@register(
+    component=True, page=False, title="AnnData embedding figure", icon="image", tags=["view"],
+    description=(
+        "A static, datashaded picture of the cells of a pipeline over an AnnData source on an "
+        "embedding such as X_umap, for reports and exports. With genes connected it draws one "
+        "small map per gene (at most max_genes), all on one colour scale with a colourbar; "
+        "otherwise it colours the cells by the obs column color_by, with the categories in "
+        "highlight drawn on top in strong colours and the rest in grey. Use a manifold map "
+        "to explore or select cells instead."
+    ),
+    config=["reduction", "color_by", "highlight", "max_genes", "value_label"],
+    default_size={"width": 760, "height": 520},
+    requires=[
+        {"key": "pipeline", "type": PIPELINE_TYPE, "required": True},
+        {"key": "genes", "required": False, "blocking": False},
+    ],
+)
+class EmbeddingFigureNode(AnnDataNode):
+
+    genes = param.Parameter(default=None, doc="""
+        Genes to draw one map each for: a list of names or symbols, or one name.""")
+
+    reduction = param.String(default="X_umap", doc="The embedding, a key of adata.obsm.")
+
+    color_by = param.String(default="", doc="""
+        The obs column to colour the cells by when no genes are given.""")
+
+    highlight = param.List(default=[], item_type=str, doc="""
+        Categories of color_by drawn on top in strong colours, the rest in grey.""")
+
+    max_genes = param.Integer(default=4, bounds=(1, 9), doc="The most genes drawn.")
+
+    value_label = param.String(default="", doc="""
+        The colourbar's label for gene expression, e.g. its unit.""")
+
+    _waiting = "Waiting for a pipeline over an AnnData source"
+
+    @param.depends(
+        "pipeline", "genes", "reduction", "color_by", "highlight", "max_genes", "value_label",
+        watch=True, on_init=True,
+    )
+    def _refresh(self, *events):
+        super()._refresh()
+
+    def _gene_list(self) -> list[str]:
+        genes = self.genes
+        if genes is None or is_failure(genes):
+            return []
+        if isinstance(genes, str):
+            genes = [genes]
+        elif isinstance(genes, pd.DataFrame):
+            genes = genes.iloc[:, 0]
+        return [str(g) for g in list(genes)[: self.max_genes] if pd.notna(g) and str(g)]
+
+    def _figure(self, size: tuple[float, float], dpi: int, theme: str):
+        from . import static
+
+        adata = self._adata_shown
+        genes = self._gene_list()
+        if genes:
+            return static.values_figure(
+                adata, self.reduction, genes, size=(size[0], None), dpi=dpi, theme=theme,
+                label=self.value_label,
+            )
+        if not self.color_by:
+            raise ValueError("Connect genes, or set color_by to an obs column.")
+        return static.category_figure(
+            adata, self.reduction, self.color_by, highlight=self.highlight, size=size, dpi=dpi, theme=theme,
+        )
+
+    def _resolve(self):
+        adata = self._adata()
+        self._adata_shown = adata
+        if adata is None:
+            return None
+        figure = self._figure((EXPORT_WIDTH, EXPORT_WIDTH * 0.6), 110, "auto")
+        return pn.pane.Matplotlib(figure, dpi=110, format="png", tight=True, sizing_mode="scale_width")
+
+    def _summary(self) -> str:
+        genes = self._gene_list()
+        what = f"expression of {', '.join(genes)}" if genes else f"coloured by {self.color_by}"
+        return f"{self._adata_shown.n_obs:,} cells on {self.reduction}, {what}"
+
+    def __export__(self, ctx):
+        from panel_flowdash.export import Chart
+
+        from . import static
+
+        if self._object is None:
+            return None
+        figure = self._figure((EXPORT_WIDTH, EXPORT_WIDTH * 0.6), EXPORT_DPI, "light")
+        return Chart(png=static.png(figure), node=ctx.node)
+
+
 COMPONENTS = {
     MANIFOLD_MAP_ID: ManifoldMapNode,
     LEIDEN_ID: LeidenNode,
     TRACKSPLOT_ID: TracksplotNode,
     CLUSTERMAP_ID: ClustermapNode,
+    EMBEDDING_FIGURE_ID: EmbeddingFigureNode,
 }
