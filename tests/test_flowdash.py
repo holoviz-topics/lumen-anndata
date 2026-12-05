@@ -7,6 +7,7 @@ import pytest
 pytest.importorskip("lumen.flowdash")
 pytest.importorskip("panel_flowdash")
 
+import holoviews as hv
 import scanpy as sc
 
 from lumen.agent import _graph
@@ -140,6 +141,14 @@ def test_only_the_latest_id_tables_stay_registered(source, monkeypatch):
     tables = set(source.execute("SELECT view_name FROM duckdb_views()")["view_name"])
     assert first not in tables and first not in source._registrations[1]
     assert source.execute(f'SELECT * FROM "{source.ids_table(["c"])}"')["obs_id"].tolist() == ["c"]
+
+
+def test_manifold_map_fills_its_tile_and_sits_flat_on_it(cells):
+    view = ManifoldMapNode(pipeline=cells)._object
+    assert view.__panel__().sizing_mode == "stretch_both"
+    figure = hv.render(view._plot_view())
+    assert figure.background_fill_alpha == 0 and figure.border_fill_alpha == 0
+    assert figure.min_width == figure.min_height == nodes_module.MAP_MIN_SIZE
 
 
 def test_manifold_map_reports_an_unknown_colour(cells):
