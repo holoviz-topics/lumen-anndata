@@ -142,6 +142,15 @@ def test_only_the_latest_id_tables_stay_registered(source, monkeypatch):
     assert source.execute(f'SELECT * FROM "{source.ids_table(["c"])}"')["obs_id"].tolist() == ["c"]
 
 
+def test_manifold_map_fills_its_tile_and_sits_flat_on_it(cells):
+    view = ManifoldMapNode(pipeline=cells)._object
+    assert view.sizing_mode == "stretch_both"
+    assert view.collapsible and not view.framed
+    assert view.plot_opts["backend_opts"] == {
+        "plot.background_fill_alpha": 0, "plot.border_fill_alpha": 0,
+    }
+
+
 def test_manifold_map_reports_an_unknown_colour(cells):
     node = ManifoldMapNode(pipeline=cells, color_by="nope")
     assert node._error.startswith("No color by 'nope'")

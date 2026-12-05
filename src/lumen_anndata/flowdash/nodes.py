@@ -223,7 +223,14 @@ class ManifoldMapNode(AnnDataNode):
         if not len(adata.obsm):
             raise ValueError("The cells have no embeddings in adata.obsm to show.")
         links = hv.link_selections.instance()
-        view = ManifoldMap(adata=adata, ls=links, show_labels=self.show_labels, responsive=True)
+        # The map fills its tile and sits flat on it: the tile already frames it.
+        view = ManifoldMap(
+            adata=adata, ls=links, show_labels=self.show_labels, responsive=True,
+            sizing_mode="stretch_both", framed=False, collapsible=True, width=200, height=200,
+            plot_opts={"backend_opts": {
+                "plot.background_fill_alpha": 0, "plot.border_fill_alpha": 0,
+            }},
+        )
         for name in ("reduction", "color_by"):
             value = getattr(self, name)
             option = _option(view.param[name].objects, value)
