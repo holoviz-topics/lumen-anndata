@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import atexit
 import copy
 import hashlib
 import tempfile
 import threading
 
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
 from typing import (
     Any, Literal, Union, cast,
@@ -140,6 +142,7 @@ class AnnDataSource(DuckDBSource):
         registrations = params.pop('_registrations', None)
         self._registrations = registrations if connection and registrations else (threading.RLock(), {})
         self._lumen_filename = None
+        self._temp_file = None
         self._prepare_adata(adata)
 
         if self._adata_store and not self._component_registry:
@@ -162,8 +165,14 @@ class AnnDataSource(DuckDBSource):
         self.tables.update({
             table: f"SELECT * FROM {table}" for table in self._component_registry.keys()
         })
-        if not self.uploaded_filename:
-            pn.state.on_session_destroyed(self._cleanup_temp_files)
+        if self._temp_file and not self.uploaded_filename:
+            # Only the file this source wrote, and only with the session that wrote it: a
+            # source built outside any session (served to every session) keeps its file
+            # until the process exits, as other sessions' sources reopen it by name.
+            if pn.state.curdoc is None:
+                atexit.register(Path(self._temp_file).unlink, missing_ok=True)
+            else:
+                pn.state.on_session_destroyed(partial(self._cleanup_temp_file, self._temp_file))
 
     def _prepare_obs_var_tables(self, adata: AnnData | None = None) -> dict[str, pd.DataFrame]:
         """Prepare obs and var tables with ID columns for SQL registration.
@@ -236,6 +245,8 @@ class AnnDataSource(DuckDBSource):
             else:
                 self._adata_store = ad.read_h5ad(adata_path)
             self._opened[adata_path] = (self._adata_store, is_temp)
+            if is_temp:
+                self._temp_file = adata_path
         self._lumen_filename = adata_path
 
     def _create_temp_file(self, adata: AnnData) -> str:
@@ -266,16 +277,10 @@ class AnnDataSource(DuckDBSource):
         return filename
 
     @classmethod
-    def _cleanup_temp_files(cls, session_context):
-        """Clean up all temporary files when session is destroyed."""
-        # Create a list of items to avoid modifying dictionary during iteration
-        items_to_process = list(cls._opened.items())
-        for filename, (_, is_temp) in items_to_process:
-            if not is_temp:
-                cls._opened.pop(filename, None)
-                continue
-            Path(filename).unlink(missing_ok=True)
-            cls._opened.pop(filename, None)
+    def _cleanup_temp_file(cls, filename: str, session_context: Any) -> None:
+        """Delete the temporary file ``filename`` and forget the AnnData object read from it."""
+        Path(filename).unlink(missing_ok=True)
+        cls._opened.pop(filename, None)
 
     @staticmethod
     def _selection_index(

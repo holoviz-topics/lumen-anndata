@@ -2,13 +2,19 @@
 Tests for lumen_anndata.source.AnnDataSource
 """
 
+from pathlib import Path
+
 import anndata as ad
 import numpy as np
 import pandas as pd
+import panel as pn
 import param
 import pytest
 import scanpy as sc
 import scipy.sparse as sp
+
+from bokeh.document import Document
+from panel.io.document import set_curdoc
 
 from lumen_anndata.operations import AnnDataOperation
 from lumen_anndata.source import AnnDataSource
@@ -307,6 +313,25 @@ def test_get_dataframe_random(sample_anndata):
     # Verify internal state tracking
     assert source._obs_ids_selected is not None
     assert len(source._obs_ids_selected) == len(filtered)
+
+
+def test_a_source_outside_any_session_keeps_its_temp_file_when_a_session_ends(fixed_sample_anndata):
+    destroyed = list(pn.state._on_session_destroyed)
+    source = AnnDataSource(adata=fixed_sample_anndata, sticky_selection=False)
+    shared = source._temp_file
+    assert pn.state._on_session_destroyed == destroyed
+
+    doc = Document()
+    with set_curdoc(doc):
+        own = AnnDataSource(adata=fixed_sample_anndata.copy(), sticky_selection=False)
+        derived = source.create_sql_expr_source({"cells": 'SELECT * FROM "obs"'})
+    assert derived._temp_file is None
+    for callback in doc.session_destroyed_callbacks:
+        callback(None)
+
+    assert not Path(own._temp_file).exists() and own._temp_file not in AnnDataSource._opened
+    assert Path(shared).exists() and shared in AnnDataSource._opened
+    assert len(source.create_sql_expr_source({"cells": 'SELECT * FROM "obs"'}).get("cells")) == 4
 
 
 def test_selection_index():
