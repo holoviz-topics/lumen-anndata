@@ -57,5 +57,5 @@ def test_wide_maps_show_their_controls(page, view):
 def test_narrow_maps_hide_their_controls_until_asked(page, view):
     _serve(page, view, 480)
     expect(page.get_by_text("Show Labels")).to_be_hidden()
-    page.locator(".host .bk-panel-models-esm-ReactComponent").first.click()
+    page.get_by_label("Show or hide the controls").click()
     expect(page.get_by_text("Show Labels")).to_be_visible()

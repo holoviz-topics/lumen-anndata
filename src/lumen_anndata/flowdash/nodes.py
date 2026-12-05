@@ -46,6 +46,10 @@ SELECTION_TABLE = "selected_cells"
 # A clustermap clusters every cell it is given; past this many it is too slow to be useful.
 CLUSTERMAP_MAX_CELLS = 20_000
 
+# A manifold map that fills its tile takes its width and height as the plot's
+# minimum size, so this lets narrow tiles shrink it below hv-anndata's 300 px.
+MAP_MIN_SIZE = 200
+
 # Width of an exported figure in inches, and its resolution.
 EXPORT_WIDTH = 7.5
 EXPORT_DPI = 200
@@ -226,7 +230,8 @@ class ManifoldMapNode(AnnDataNode):
         # The map fills its tile and sits flat on it: the tile already frames it.
         view = ManifoldMap(
             adata=adata, ls=links, show_labels=self.show_labels, responsive=True,
-            sizing_mode="stretch_both", framed=False, collapsible=True, width=200, height=200,
+            sizing_mode="stretch_both", framed=False, collapsible=True,
+            width=MAP_MIN_SIZE, height=MAP_MIN_SIZE,
             plot_opts={"backend_opts": {
                 "plot.background_fill_alpha": 0, "plot.border_fill_alpha": 0,
             }},
