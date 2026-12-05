@@ -206,6 +206,109 @@ def test_materialization_on_execute(sample_anndata):
     assert "obsm_X_pca" in source._materialized_tables
 
 
+def test_empty_adata_components():
+    """Test behavior with empty AnnData objects or components."""
+    empty_adata = ad.AnnData(np.empty((0, 0)))
+    source = AnnDataSource(adata=empty_adata)
+    tables = source.get_tables()
+    assert not tables
+
+
+def test_execute_basic_queries(sample_anndata):
+    """Test executing basic SQL queries."""
+    source = AnnDataSource(adata=sample_anndata)
+
+    # Test simple SELECT query on obs table
+    obs_result = source.execute("SELECT * FROM obs LIMIT 10")
+    assert len(obs_result) == 10
+    assert "obs_id" in obs_result.columns
+    assert "cell_type" in obs_result.columns
+
+    # Test filtering with WHERE clause
+    filtered_obs = source.execute("SELECT * FROM obs WHERE cell_type = 'B'")
+    assert all(filtered_obs["cell_type"] == "B")
+
+    # Test query with aggregation
+    agg_result = source.execute("""
+        SELECT cell_type, COUNT(*) as count, AVG(n_genes_by_counts) as avg_genes
+        FROM obs
+        GROUP BY cell_type
+    """)
+    assert len(agg_result) <= 3  # Should have at most 3 cell types
+    assert "count" in agg_result.columns
+    assert "avg_genes" in agg_result.columns
+
+
+def test_execute_multidim_queries(sample_anndata):
+    """Test executing queries on multidimensional arrays."""
+    source = AnnDataSource(adata=sample_anndata)
+
+    # Query obsm component
+    pca_result = source.execute("SELECT * FROM obsm_X_pca LIMIT 5")
+    assert "obs_id" in pca_result.columns
+    assert "X_pca_0" in pca_result.columns
+
+    # Query varm component
+    varm_result = source.execute("SELECT * FROM varm_PCs LIMIT 5")
+    assert "var_id" in varm_result.columns
+    assert "PCs_0" in varm_result.columns
+
+
+def test_execute_with_joins(sample_anndata):
+    """Test executing queries with joins between tables."""
+    source = AnnDataSource(adata=sample_anndata)
+
+    # Join obs metadata with obsm_X_pca data
+    join_result = source.execute("""
+        SELECT o.cell_type, COUNT(*) as pca_count
+        FROM obsm_X_pca x
+        JOIN obs o ON x.obs_id = o.obs_id
+        GROUP BY o.cell_type
+    """)
+
+    assert "cell_type" in join_result.columns
+    assert "pca_count" in join_result.columns
+
+    # Join var metadata with varm_PCs data
+    gene_pca = source.execute("""
+        SELECT v.gene_type, COUNT(*) as pc_count
+        FROM varm_PCs p
+        JOIN var v ON p.var_id = v.var_id
+        GROUP BY v.gene_type
+    """)
+
+    assert "gene_type" in gene_pca.columns
+    assert "pc_count" in gene_pca.columns
+    assert len(gene_pca) <= 3  # Should have at most 3 gene types
+
+
+def test_get_dataframe_random(sample_anndata):
+    """Test the get method returning DataFrame with random data."""
+    source = AnnDataSource(adata=sample_anndata)
+
+    # Get obs table with filter
+    b_cells = source.get("obs", cell_type="B")
+    assert all(b_cells["cell_type"] == "B")
+
+    # Get with multiple filters
+    filtered = source.get("obs", cell_type="B", sample_id="sample1")
+    assert all(filtered["cell_type"] == "B")
+    assert all(filtered["sample_id"] == "sample1")
+
+    # Get with list filter
+    multi_sample = source.get("obs", sample_id=["sample1", "sample2"])
+    assert all(multi_sample["sample_id"].isin(["sample1", "sample2"]))
+
+    # Get obsm data with selection tracking from previous query
+    # (This tests that the sample_id filtered obs_ids are used for obsm_X_pca)
+    pca_data = source.get("obsm_X_pca")
+    assert all(np.isin(pca_data["obs_id"], filtered["obs_id"]))
+
+    # Verify internal state tracking
+    assert source._obs_ids_selected is not None
+    assert len(source._obs_ids_selected) == len(filtered)
+
+
 def test_selection_index():
     names = pd.Index(["a", "b", "c", "d"])
     frame = pd.DataFrame({"kind": ["x", "y", "x", "z"]}, index=names)
@@ -255,6 +358,54 @@ def test_get_anndata_of_every_cell_shares_the_matrices_read_only(fixed_sample_an
     assert store.uns["info"] == {"version": "1.0"}
     np.testing.assert_array_equal(store.X.toarray(), fixed_sample_anndata.raw.X.toarray())
     assert "leiden" not in source.get("obs", return_type="anndata").obs
+
+
+def test_get_anndata_of_every_cell_shares_int64_sparse_indices(fixed_sample_anndata):
+    X = sp.csr_matrix(fixed_sample_anndata.X)
+    X.indices = X.indices.astype(np.int64)
+    X.indptr = X.indptr.astype(np.int64)
+    fixed_sample_anndata.X = X
+    source = AnnDataSource(adata=fixed_sample_anndata, sticky_selection=False)
+    store = source._adata_store
+    adata = source.get("obs", return_type="anndata")
+
+    for name in ("data", "indices", "indptr"):
+        assert np.shares_memory(getattr(adata.X, name), getattr(store.X, name))
+        assert not getattr(adata.X, name).flags.writeable
+        assert getattr(store.X, name).flags.writeable
+    assert adata.X.indices.dtype == np.int64
+
+
+@pytest.mark.parametrize("selection", [None, np.array(["cell_0", "cell_2"])], ids=["every_cell", "partial"])
+def test_get_anndata_matrices_are_replaced_not_written(fixed_sample_anndata, selection):
+    source = AnnDataSource(adata=fixed_sample_anndata, sticky_selection=False)
+    source._obs_ids_selected = selection
+    store_X = source._adata_store.X.copy()
+    adata = source.get("obs", return_type="anndata")
+    if selection is None:
+        with pytest.raises(ValueError, match="read-only"):
+            sc.pp.log1p(adata)
+
+    adata.X = np.log1p(adata.X)
+    sc.pp.log1p(adata.copy())
+    np.testing.assert_array_equal(source._adata_store.X, store_X)
+
+
+def test_get_anndata_of_every_cell_copies_other_entries(fixed_sample_anndata):
+    fixed_sample_anndata.obsm["frame"] = pd.DataFrame({"u": [0.0, 1.0, 2.0, 3.0]}, index=fixed_sample_anndata.obs_names)
+    fixed_sample_anndata.uns["images"] = {"hires": np.zeros((2, 2))}
+    source = AnnDataSource(adata=fixed_sample_anndata, sticky_selection=False)
+    store = source._adata_store
+    adata = source.get("obs", return_type="anndata")
+
+    adata.obsm["frame"]["u"] = 1.0
+    assert list(store.obsm["frame"]["u"]) == [0.0, 1.0, 2.0, 3.0]
+
+    assert np.shares_memory(adata.uns["images"]["hires"], store.uns["images"]["hires"])
+    with pytest.raises(ValueError, match="read-only"):
+        adata.uns["images"]["hires"][:] = 1
+    adata.uns["images"]["lowres"] = np.ones(1)
+    assert "lowres" not in store.uns["images"]
 
 
 def test_get_anndata_sample(sample_anndata):

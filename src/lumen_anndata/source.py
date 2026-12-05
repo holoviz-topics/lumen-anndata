@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import tempfile
 import threading
@@ -37,21 +38,40 @@ MAX_ID_TABLES = 16
 
 
 def _read_only(array: Any) -> Any:
-    """``array`` sharing its buffers but refusing writes, for numpy and scipy sparse arrays."""
+    """
+    ``array`` sharing its buffers but refusing writes, for numpy arrays and
+    compressed scipy sparse matrices. Other entries (DataFrames, dask or
+    awkward arrays) are copied, so writing them never reaches the store.
+    """
     if issparse(array) and hasattr(array, "indptr"):
-        # Views of the buffers, so only this copy refuses writes, not the store's.
-        array = array.__class__(
-            (array.data.view(), array.indices.view(), array.indptr.view()), shape=array.shape, copy=False
-        )
-        buffers = (array.data, array.indices, array.indptr)
+        # Not via the constructor: it downcasts int64 indices that fit in int32,
+        # which copies them (about 1 GB per read on a large atlas).
+        out = copy.copy(array)
+        out.data, out.indices, out.indptr = array.data.view(), array.indices.view(), array.indptr.view()
+        buffers = (out.data, out.indices, out.indptr)
     elif isinstance(array, np.ndarray):
-        array = array.view()
-        buffers = (array,)
+        out = array.view()
+        buffers = (out,)
+    elif hasattr(array, "copy"):
+        return array.copy()
     else:
-        return array
+        return deepcopy(array)
     for buffer in buffers:
         buffer.flags.writeable = False
-    return array
+    return out
+
+
+def _copy_uns(value: Any) -> Any:
+    """
+    A copy of ``uns`` whose nested dicts are copies, so writes at any depth stay
+    local, while arrays (spatial images, rank_genes_groups records) are shared
+    read-only rather than copied.
+    """
+    if isinstance(value, dict):
+        return {k: _copy_uns(v) for k, v in value.items()}
+    if isinstance(value, np.ndarray):
+        return _read_only(value)
+    return deepcopy(value)
 
 
 class AnnDataSource(DuckDBSource):
@@ -287,7 +307,7 @@ class AnnDataSource(DuckDBSource):
             return slice(None)
         return np.flatnonzero(mask)
 
-    def _unshared_store(self) -> AnnData:
+    def _whole_store_readonly(self) -> AnnData:
         """
         The whole store as an AnnData object of its own that shares the
         store's matrices rather than copying them. Its obs, var and uns are
@@ -304,11 +324,12 @@ class AnnDataSource(DuckDBSource):
             X=_read_only(store.X),
             obs=store.obs.copy(),
             var=store.var.copy(),
-            uns=deepcopy(store.uns),
+            uns=_copy_uns(store.uns),
             obsm={k: _read_only(v) for k, v in store.obsm.items()},
             varm={k: _read_only(v) for k, v in store.varm.items()},
             obsp={k: _read_only(v) for k, v in store.obsp.items()},
             varp={k: _read_only(v) for k, v in store.varp.items()},
+            # Newer AnnData lists X as layers[None]; passing it again alongside X raises.
             layers={k: _read_only(v) for k, v in store.layers.items() if k is not None},
         )
         if store.raw is not None:
@@ -613,7 +634,7 @@ class AnnDataSource(DuckDBSource):
         obs_index = self._selection_index(store.obs_names, store.obs, obs_ids, query)
         var_index = self._selection_index(store.var_names, store.var, var_ids, query)
         if isinstance(obs_index, slice) and isinstance(var_index, slice):
-            adata = self._unshared_store()
+            adata = self._whole_store_readonly()
         else:
             adata = store[obs_index, var_index]
 
@@ -703,7 +724,11 @@ class AnnDataSource(DuckDBSource):
         Returns
         -------
         Union[pd.DataFrame, AnnData]
-            DataFrame or AnnData object containing the queried data.
+            DataFrame or AnnData object containing the queried data. An
+            AnnData result may hold the store's matrices read-only (when it
+            covers every cell) or be a view of the store, so callers replace
+            matrices (``adata.X = ...``) or work on ``adata.copy()`` rather
+            than writing into them; in-place writes raise on read-only matrices.
         """
         query.pop("__dask", None)  # Remove dask-specific parameter
         return_type = cast(Literal["pandas", "anndata"], query.pop("return_type", "pandas"))

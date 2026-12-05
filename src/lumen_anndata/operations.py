@@ -56,7 +56,13 @@ class labeller(Operation):
 
 
 class AnnDataOperation(param.ParameterizedFunction):
-    """Base class for operations that can be applied to AnnData objects."""
+    """
+    Base class for operations that can be applied to AnnData objects.
+
+    The AnnData object an operation receives may share the source's matrices
+    read-only, so an operation adds or replaces entries (``adata.obs[...]``,
+    ``adata.X = ...``) rather than writing into existing matrices in place.
+    """
 
     requires = param.List(default=[], doc="Tables required by this operation.")
 
