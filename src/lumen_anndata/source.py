@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import tempfile
+import threading
+import weakref
 
+from collections import deque
 from copy import deepcopy
 from pathlib import Path
 from typing import (
@@ -13,7 +16,6 @@ from typing import (
 import anndata as ad
 import numpy as np
 import pandas as pd
-import panel as pn
 import param
 
 from anndata import AnnData
@@ -70,6 +72,15 @@ class AnnDataSource(DuckDBSource):
 
     _opened = {}  # Track files: {filename: (adata_object, is_temporary)}
 
+    # Live sources per file. A file stays open, and a temporary file on disk,
+    # until the last source using it is garbage collected, so a source cached
+    # across sessions keeps its file however it was first opened.
+    # Finalizers can run during garbage collection inside a locked section, so
+    # they only queue a release; whoever holds the lock applies the queue.
+    _refs: dict[str, int] = {}
+    _released: deque[str] = deque()
+    _lock = threading.Lock()
+
     def __init__(self, **params: Any):
         """Initialize AnnDataSource from an AnnData object or file path."""
         connection = params.pop('_connection', None)
@@ -83,7 +94,7 @@ class AnnDataSource(DuckDBSource):
         self._obs_ids_selected = params.pop('_obs_ids_selected', None)
         self._var_ids_selected = params.pop('_var_ids_selected', None)
         self._lumen_filename = None
-        self._prepare_adata(adata)
+        self._prepare_adata(adata, retain=not params.get("uploaded_filename"))
 
         initial_mirrors = {}
         if self._adata_store:
@@ -107,8 +118,6 @@ class AnnDataSource(DuckDBSource):
         self.tables.update({
             table: f"SELECT * FROM {table}" for table in self._component_registry.keys()
         })
-        if not self.uploaded_filename:
-            pn.state.on_session_destroyed(self._cleanup_temp_files)
 
     def _prepare_obs_var_tables(self, adata: AnnData | None = None) -> dict[str, pd.DataFrame]:
         """Prepare obs and var tables with ID columns for SQL registration.
@@ -156,7 +165,7 @@ class AnnDataSource(DuckDBSource):
             if table_name not in self.tables:
                 self.tables[table_name] = f"SELECT * FROM {table_name}"
 
-    def _prepare_adata(self, adata):
+    def _prepare_adata(self, adata, retain: bool = False):
         """Prepare AnnData object from file path or AnnData instance."""
         if isinstance(adata, (str, Path)):
             adata_path = str(adata)
@@ -170,14 +179,20 @@ class AnnDataSource(DuckDBSource):
             raise ValueError("Invalid 'adata' parameter: must be AnnData instance or path to .h5ad file.")
 
         # Used to access the *RAW* data saved on file; DO NOT use `get` method to retrieve the processed data!
-        if adata_path in self._opened:
-            self._adata_store = self._opened[adata_path][0]
-        else:
-            if isinstance(adata_obj, AnnData):
-                self._adata_store = adata_obj
+        with self._lock:
+            if adata_path in self._opened:
+                self._adata_store = self._opened[adata_path][0]
             else:
-                self._adata_store = ad.read_h5ad(adata_path)
-            self._opened[adata_path] = (self._adata_store, is_temp)
+                if isinstance(adata_obj, AnnData):
+                    self._adata_store = adata_obj
+                else:
+                    self._adata_store = ad.read_h5ad(adata_path)
+                # A file kept for an upload is never deleted.
+                self._opened[adata_path] = (self._adata_store, is_temp and retain)
+            if retain:
+                self._refs[adata_path] = self._refs.get(adata_path, 0) + 1
+                weakref.finalize(self, type(self)._release, adata_path)
+            self._apply_releases()
         self._lumen_filename = adata_path
 
     def _create_temp_file(self, adata: AnnData) -> str:
@@ -208,16 +223,27 @@ class AnnDataSource(DuckDBSource):
         return filename
 
     @classmethod
-    def _cleanup_temp_files(cls, session_context):
-        """Clean up all temporary files when session is destroyed."""
-        # Create a list of items to avoid modifying dictionary during iteration
-        items_to_process = list(cls._opened.items())
-        for filename, (_, is_temp) in items_to_process:
-            if not is_temp:
-                cls._opened.pop(filename, None)
+    def _release(cls, filename: str) -> None:
+        """Drop one source's hold on *filename*; the last one closes it and deletes a temporary file."""
+        cls._released.append(filename)
+        if cls._lock.acquire(blocking=False):
+            try:
+                cls._apply_releases()
+            finally:
+                cls._lock.release()
+
+    @classmethod
+    def _apply_releases(cls) -> None:
+        while cls._released:
+            filename = cls._released.popleft()
+            count = cls._refs.get(filename, 0) - 1
+            if count > 0:
+                cls._refs[filename] = count
                 continue
-            Path(filename).unlink(missing_ok=True)
-            cls._opened.pop(filename, None)
+            cls._refs.pop(filename, None)
+            entry = cls._opened.pop(filename, None)
+            if entry is not None and entry[1]:
+                Path(filename).unlink(missing_ok=True)
 
     @staticmethod
     def _get_adata_slice_labels(
@@ -716,8 +742,9 @@ class AnnDataSource(DuckDBSource):
             # Re-register obs and var tables with the new AnnData's data using utility method
             new_tables = source._prepare_obs_var_tables(adata)
             source._register_tables(new_tables)
-            is_temp = self._opened[source._lumen_filename][1]
-            self._opened[source._lumen_filename] = (adata, is_temp)
+            with self._lock:
+                is_temp = self._opened[source._lumen_filename][1]
+                self._opened[source._lumen_filename] = (adata, is_temp)
 
         # Refine selections based on what's actually present in the new tables
         obs_ids = self._obs_ids_selected
