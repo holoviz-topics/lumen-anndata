@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import atexit
+import copy
 import hashlib
 import tempfile
 import threading
 
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
 from typing import (
     Any, Literal, Union, cast,
@@ -25,6 +28,7 @@ from lumen.serializers import Serializer
 from lumen.sources.duckdb import DuckDBSource
 from lumen.transforms import SQLFilter, SQLPreFilter, SQLSelectFrom
 from lumen.util import resolve_module_reference
+from scipy.sparse import issparse
 from sqlglot import parse_one
 from sqlglot.expressions import Table
 
@@ -33,6 +37,43 @@ ComponentRegistry = dict[str, ComponentInfo]
 
 # Cell id tables registered on one connection, kept for the latest selections only.
 MAX_ID_TABLES = 16
+
+
+def _read_only(array: Any) -> Any:
+    """
+    ``array`` sharing its buffers but refusing writes, for numpy arrays and
+    compressed scipy sparse matrices. Other entries (DataFrames, dask or
+    awkward arrays) are copied, so writing them never reaches the store.
+    """
+    if issparse(array) and hasattr(array, "indptr"):
+        # Not via the constructor: it downcasts int64 indices that fit in int32,
+        # which copies them (about 1 GB per read on a large atlas).
+        out = copy.copy(array)
+        out.data, out.indices, out.indptr = array.data.view(), array.indices.view(), array.indptr.view()
+        buffers = (out.data, out.indices, out.indptr)
+    elif isinstance(array, np.ndarray):
+        out = array.view()
+        buffers = (out,)
+    elif hasattr(array, "copy"):
+        return array.copy()
+    else:
+        return deepcopy(array)
+    for buffer in buffers:
+        buffer.flags.writeable = False
+    return out
+
+
+def _copy_uns(value: Any) -> Any:
+    """
+    A copy of ``uns`` whose nested dicts are copies, so writes at any depth stay
+    local, while arrays (spatial images, rank_genes_groups records) are shared
+    read-only rather than copied.
+    """
+    if isinstance(value, dict):
+        return {k: _copy_uns(v) for k, v in value.items()}
+    if isinstance(value, np.ndarray):
+        return _read_only(value)
+    return deepcopy(value)
 
 
 class AnnDataSource(DuckDBSource):
@@ -101,6 +142,7 @@ class AnnDataSource(DuckDBSource):
         registrations = params.pop('_registrations', None)
         self._registrations = registrations if connection and registrations else (threading.RLock(), {})
         self._lumen_filename = None
+        self._temp_file = None
         self._prepare_adata(adata)
 
         if self._adata_store and not self._component_registry:
@@ -123,8 +165,14 @@ class AnnDataSource(DuckDBSource):
         self.tables.update({
             table: f"SELECT * FROM {table}" for table in self._component_registry.keys()
         })
-        if not self.uploaded_filename:
-            pn.state.on_session_destroyed(self._cleanup_temp_files)
+        if self._temp_file and not self.uploaded_filename:
+            # Only the file this source wrote, and only with the session that wrote it: a
+            # source built outside any session (served to every session) keeps its file
+            # until the process exits, as other sessions' sources reopen it by name.
+            if pn.state.curdoc is None:
+                atexit.register(Path(self._temp_file).unlink, missing_ok=True)
+            else:
+                pn.state.on_session_destroyed(partial(self._cleanup_temp_file, self._temp_file))
 
     def _prepare_obs_var_tables(self, adata: AnnData | None = None) -> dict[str, pd.DataFrame]:
         """Prepare obs and var tables with ID columns for SQL registration.
@@ -197,6 +245,8 @@ class AnnDataSource(DuckDBSource):
             else:
                 self._adata_store = ad.read_h5ad(adata_path)
             self._opened[adata_path] = (self._adata_store, is_temp)
+            if is_temp:
+                self._temp_file = adata_path
         self._lumen_filename = adata_path
 
     def _create_temp_file(self, adata: AnnData) -> str:
@@ -227,37 +277,74 @@ class AnnDataSource(DuckDBSource):
         return filename
 
     @classmethod
-    def _cleanup_temp_files(cls, session_context):
-        """Clean up all temporary files when session is destroyed."""
-        # Create a list of items to avoid modifying dictionary during iteration
-        items_to_process = list(cls._opened.items())
-        for filename, (_, is_temp) in items_to_process:
-            if not is_temp:
-                cls._opened.pop(filename, None)
-                continue
-            Path(filename).unlink(missing_ok=True)
-            cls._opened.pop(filename, None)
+    def _cleanup_temp_file(cls, filename: str, session_context: Any) -> None:
+        """Delete the temporary file ``filename`` and forget the AnnData object read from it."""
+        Path(filename).unlink(missing_ok=True)
+        cls._opened.pop(filename, None)
 
     @staticmethod
-    def _get_adata_slice_labels(
-        original_adata_index: pd.Index,
+    def _selection_index(
+        names: pd.Index,
+        frame: pd.DataFrame,
         selected_ids: pd.Series | np.ndarray | list[str] | None,
-    ) -> Union[slice, list[str]]:
-        """Convert selection IDs to a format suitable for AnnData slicing (sorted list of present string IDs)."""
-        if selected_ids is None:
+        query_filters: dict[str, Any],
+    ) -> slice | np.ndarray:
+        """
+        The positions of the rows of ``frame`` (indexed by ``names``) the
+        selection and the query filters on its columns keep, in store order,
+        or ``slice(None)`` when they keep every row, so AnnData slices
+        nothing rather than fancy-indexing every cell.
+        """
+        mask = None
+        if selected_ids is not None:
+            # pd.Index accepts Series, ndarray, list, Index and pandas extension
+            # arrays (e.g. ArrowStringArray), so a single path handles every case.
+            ids = pd.Index(selected_ids).unique().astype(str)
+            mask = pd.Index(names).astype(str).isin(ids)
+        for key, value in query_filters.items():
+            if key not in frame.columns:
+                continue
+            column = frame[key]
+            condition = column.isin(value) if isinstance(value, (list, tuple)) else column == value
+            condition = np.asarray(condition, dtype=bool)
+            mask = condition if mask is None else mask & condition
+        if mask is None or mask.all():
             return slice(None)
+        return np.flatnonzero(mask)
 
-        if not isinstance(original_adata_index, pd.Index):
-            original_adata_index = pd.Index(original_adata_index)
-
-        original_str_index = original_adata_index.astype(str)
-
-        # pd.Index accepts Series, ndarray, list, Index and pandas extension
-        # arrays (e.g. ArrowStringArray), so a single path handles every case.
-        unique_selected_ids = pd.Index(selected_ids).unique().astype(str)
-
-        present_ids = original_str_index.intersection(unique_selected_ids)
-        return sorted(present_ids.to_list())
+    def _whole_store_readonly(self) -> AnnData:
+        """
+        The whole store as an AnnData object of its own that shares the
+        store's matrices rather than copying them. Its obs, var and uns are
+        copies, so a node writing them (Leiden) changes only its own object,
+        and the shared matrices are read-only, so an in-place write raises
+        rather than changing every session's data. A view protects the store
+        too, but re-slices the whole matrix on every ``.X``, which on a large
+        atlas takes about a second each time.
+        """
+        store = self._adata_store
+        if store.isbacked:
+            return store[:, :]
+        out = AnnData(
+            X=_read_only(store.X),
+            obs=store.obs.copy(),
+            var=store.var.copy(),
+            uns=_copy_uns(store.uns),
+            obsm={k: _read_only(v) for k, v in store.obsm.items()},
+            varm={k: _read_only(v) for k, v in store.varm.items()},
+            obsp={k: _read_only(v) for k, v in store.obsp.items()},
+            varp={k: _read_only(v) for k, v in store.varp.items()},
+            # Newer AnnData lists X as layers[None]; passing it again alongside X raises.
+            layers={k: _read_only(v) for k, v in store.layers.items() if k is not None},
+        )
+        if store.raw is not None:
+            out.raw = AnnData(
+                X=_read_only(store.raw.X),
+                obs=pd.DataFrame(index=store.obs_names),
+                var=store.raw.var.copy(),
+                varm={k: _read_only(v) for k, v in store.raw.varm.items()},
+            )
+        return out
 
     def _build_component_registry_map(self) -> ComponentRegistry:
         """Create registry of all AnnData components that can be mirrored to SQL tables."""
@@ -434,41 +521,6 @@ class AnnDataSource(DuckDBSource):
         schema_df = self.execute(f'PRAGMA table_info("{table_name}")')
         return column_name in schema_df["name"].astype(str).values
 
-    def _prepare_anndata_slice_from_query(
-        self,
-        initial_obs_slice_labels: Union[slice, list[str]],
-        initial_var_slice_labels: Union[slice, list[str]],
-        query_filters: dict[str, Any],
-    ) -> tuple[list[str], list[str]]:
-        """
-        Refine AnnData observation and variable slices based on query_filters.
-        Applies filters to adata.obs and adata.var.
-        """
-        effective_obs_names = self._adata_store.obs_names if isinstance(initial_obs_slice_labels, slice) else pd.Index(initial_obs_slice_labels)
-        effective_var_names = self._adata_store.var_names if isinstance(initial_var_slice_labels, slice) else pd.Index(initial_var_slice_labels)
-
-        final_obs_keep_mask = pd.Series(True, index=effective_obs_names)
-        final_var_keep_mask = pd.Series(True, index=effective_var_names)
-
-        if not effective_obs_names.empty:
-            for key, value in query_filters.items():
-                if key in self._adata_store.obs.columns:
-                    obs_column_data = self._adata_store.obs.loc[effective_obs_names, key]
-                    condition = obs_column_data.isin(value) if isinstance(value, (list, tuple)) else (obs_column_data == value)
-                    final_obs_keep_mask &= condition.reindex(effective_obs_names, fill_value=False)
-
-        if not effective_var_names.empty:
-            for key, value in query_filters.items():
-                if key in self._adata_store.var.columns:
-                    var_column_data = self._adata_store.var.loc[effective_var_names, key]
-                    condition = var_column_data.isin(value) if isinstance(value, (list, tuple)) else (var_column_data == value)
-                    final_var_keep_mask &= condition.reindex(effective_var_names, fill_value=False)
-
-        final_obs_labels = effective_obs_names[final_obs_keep_mask].tolist()
-        final_var_labels = effective_var_names[final_var_keep_mask].tolist()
-
-        return final_obs_labels, final_var_labels
-
     def _refine_ids_from_df(self, df: pd.DataFrame, obs_ids: Any = None, var_ids: Any = None) -> tuple[Any, Any]:
         """Refine obs and var IDs based on what's present in a dataframe.
 
@@ -583,11 +635,13 @@ class AnnDataSource(DuckDBSource):
                 except Exception as e:
                     self.param.warning(f"Could not extract IDs from table '{table}': {e}")
 
-        obs_slice_labels = self._get_adata_slice_labels(self._adata_store.obs_names, obs_ids)
-        var_slice_labels = self._get_adata_slice_labels(self._adata_store.var_names, var_ids)
-
-        final_obs_labels, final_var_labels = self._prepare_anndata_slice_from_query(obs_slice_labels, var_slice_labels, query)
-        adata = self._adata_store[final_obs_labels, final_var_labels]
+        store = self._adata_store
+        obs_index = self._selection_index(store.obs_names, store.obs, obs_ids, query)
+        var_index = self._selection_index(store.var_names, store.var, var_ids, query)
+        if isinstance(obs_index, slice) and isinstance(var_index, slice):
+            adata = self._whole_store_readonly()
+        else:
+            adata = store[obs_index, var_index]
 
         if self.operations:
             adata = self._apply_operations(adata)
@@ -675,7 +729,11 @@ class AnnDataSource(DuckDBSource):
         Returns
         -------
         Union[pd.DataFrame, AnnData]
-            DataFrame or AnnData object containing the queried data.
+            DataFrame or AnnData object containing the queried data. An
+            AnnData result may hold the store's matrices read-only (when it
+            covers every cell) or be a view of the store, so callers replace
+            matrices (``adata.X = ...``) or work on ``adata.copy()`` rather
+            than writing into them; in-place writes raise on read-only matrices.
         """
         query.pop("__dask", None)  # Remove dask-specific parameter
         return_type = cast(Literal["pandas", "anndata"], query.pop("return_type", "pandas"))

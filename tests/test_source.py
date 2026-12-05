@@ -2,13 +2,19 @@
 Tests for lumen_anndata.source.AnnDataSource
 """
 
+from pathlib import Path
+
 import anndata as ad
 import numpy as np
 import pandas as pd
+import panel as pn
 import param
 import pytest
 import scanpy as sc
 import scipy.sparse as sp
+
+from bokeh.document import Document
+from panel.io.document import set_curdoc
 
 from lumen_anndata.operations import AnnDataOperation
 from lumen_anndata.source import AnnDataSource
@@ -206,16 +212,6 @@ def test_materialization_on_execute(sample_anndata):
     assert "obsm_X_pca" in source._materialized_tables
 
 
-def test_get_adata_slice_labels(fixed_sample_anndata):
-    source = AnnDataSource(adata=fixed_sample_anndata)
-    original_index = pd.Index(["a", "b", "c", "d"])
-    assert source._get_adata_slice_labels(original_index, None) == slice(None)
-    assert source._get_adata_slice_labels(original_index, ["b", "d", "e"]) == ["b", "d"]
-    assert source._get_adata_slice_labels(original_index, pd.Series(["c", "a", "c"])) == ["a", "c"]
-    assert source._get_adata_slice_labels(original_index, np.array([1, 2], dtype=object)) == []
-    assert source._get_adata_slice_labels(pd.Index([10, 20, 30]), ["10", "50"]) == ["10"]
-
-
 def test_empty_adata_components():
     """Test behavior with empty AnnData objects or components."""
     empty_adata = ad.AnnData(np.empty((0, 0)))
@@ -317,6 +313,124 @@ def test_get_dataframe_random(sample_anndata):
     # Verify internal state tracking
     assert source._obs_ids_selected is not None
     assert len(source._obs_ids_selected) == len(filtered)
+
+
+def test_a_source_outside_any_session_keeps_its_temp_file_when_a_session_ends(fixed_sample_anndata):
+    destroyed = list(pn.state._on_session_destroyed)
+    source = AnnDataSource(adata=fixed_sample_anndata, sticky_selection=False)
+    shared = source._temp_file
+    assert pn.state._on_session_destroyed == destroyed
+
+    doc = Document()
+    with set_curdoc(doc):
+        own = AnnDataSource(adata=fixed_sample_anndata.copy(), sticky_selection=False)
+        derived = source.create_sql_expr_source({"cells": 'SELECT * FROM "obs"'})
+    assert derived._temp_file is None
+    for callback in doc.session_destroyed_callbacks:
+        callback(None)
+
+    assert not Path(own._temp_file).exists() and own._temp_file not in AnnDataSource._opened
+    assert Path(shared).exists() and shared in AnnDataSource._opened
+    assert len(source.create_sql_expr_source({"cells": 'SELECT * FROM "obs"'}).get("cells")) == 4
+
+
+def test_selection_index():
+    names = pd.Index(["a", "b", "c", "d"])
+    frame = pd.DataFrame({"kind": ["x", "y", "x", "z"]}, index=names)
+    assert AnnDataSource._selection_index(names, frame, None, {}) == slice(None)
+    assert AnnDataSource._selection_index(names, frame, ["d", "c", "b", "a"], {}) == slice(None)
+    np.testing.assert_array_equal(AnnDataSource._selection_index(names, frame, ["d", "b", "e"], {}), [1, 3])
+    np.testing.assert_array_equal(AnnDataSource._selection_index(names, frame, pd.Series(["c", "a", "c"]), {}), [0, 2])
+    assert len(AnnDataSource._selection_index(names, frame, np.array([1, 2], dtype=object), {})) == 0
+    np.testing.assert_array_equal(AnnDataSource._selection_index(pd.Index([10, 20, 30]), frame.iloc[:3], ["10", "50"], {}), [0])
+    np.testing.assert_array_equal(AnnDataSource._selection_index(names, frame, None, {"kind": "x"}), [0, 2])
+    np.testing.assert_array_equal(AnnDataSource._selection_index(names, frame, ["a", "b"], {"kind": ["x", "z"]}), [0])
+    assert AnnDataSource._selection_index(names, frame, None, {"other": 1}) == slice(None)
+
+
+def test_get_anndata_keeps_store_order(fixed_sample_anndata):
+    source = AnnDataSource(adata=fixed_sample_anndata, sticky_selection=False)
+    source._obs_ids_selected = np.array(["cell_3", "cell_0"])
+    adata = source.get("obs", return_type="anndata")
+    assert list(adata.obs_names) == ["cell_0", "cell_3"]
+    np.testing.assert_array_equal(adata.X, fixed_sample_anndata.X[[0, 3]])
+
+
+def test_get_anndata_of_every_cell_shares_the_matrices_read_only(fixed_sample_anndata):
+    fixed_sample_anndata.X = sp.csr_matrix(fixed_sample_anndata.X)
+    fixed_sample_anndata.raw = fixed_sample_anndata
+    source = AnnDataSource(adata=fixed_sample_anndata, sticky_selection=False)
+    store = source._adata_store
+    adata = source.get("obs", return_type="anndata")
+
+    assert not adata.is_view
+    assert np.shares_memory(adata.X.data, store.X.data)
+    assert np.shares_memory(adata.obsm["X_pca"], store.obsm["X_pca"])
+    assert np.shares_memory(adata.raw.X.data, store.raw.X.data)
+    np.testing.assert_array_equal(adata.layers["counts"], store.layers["counts"])
+    assert adata.uns["info"] == {"version": "1.0"}
+
+    with pytest.raises(ValueError, match="read-only"):
+        adata.X.data[:] = 0
+    with pytest.raises(ValueError, match="read-only"):
+        adata.obsm["X_pca"][:] = 0
+    assert store.X.data.flags.writeable and store.obsm["X_pca"].flags.writeable
+
+    adata.obs["leiden"] = "0"
+    adata.uns["info"]["version"] = "2.0"
+    sc.pp.normalize_total(adata)
+    assert "leiden" not in store.obs
+    assert store.uns["info"] == {"version": "1.0"}
+    np.testing.assert_array_equal(store.X.toarray(), fixed_sample_anndata.raw.X.toarray())
+    assert "leiden" not in source.get("obs", return_type="anndata").obs
+
+
+def test_get_anndata_of_every_cell_shares_int64_sparse_indices(fixed_sample_anndata):
+    X = sp.csr_matrix(fixed_sample_anndata.X)
+    X.indices = X.indices.astype(np.int64)
+    X.indptr = X.indptr.astype(np.int64)
+    fixed_sample_anndata.X = X
+    source = AnnDataSource(adata=fixed_sample_anndata, sticky_selection=False)
+    store = source._adata_store
+    adata = source.get("obs", return_type="anndata")
+
+    for name in ("data", "indices", "indptr"):
+        assert np.shares_memory(getattr(adata.X, name), getattr(store.X, name))
+        assert not getattr(adata.X, name).flags.writeable
+        assert getattr(store.X, name).flags.writeable
+    assert adata.X.indices.dtype == np.int64
+
+
+@pytest.mark.parametrize("selection", [None, np.array(["cell_0", "cell_2"])], ids=["every_cell", "partial"])
+def test_get_anndata_matrices_are_replaced_not_written(fixed_sample_anndata, selection):
+    source = AnnDataSource(adata=fixed_sample_anndata, sticky_selection=False)
+    source._obs_ids_selected = selection
+    store_X = source._adata_store.X.copy()
+    adata = source.get("obs", return_type="anndata")
+    if selection is None:
+        with pytest.raises(ValueError, match="read-only"):
+            sc.pp.log1p(adata)
+
+    adata.X = np.log1p(adata.X)
+    sc.pp.log1p(adata.copy())
+    np.testing.assert_array_equal(source._adata_store.X, store_X)
+
+
+def test_get_anndata_of_every_cell_copies_other_entries(fixed_sample_anndata):
+    fixed_sample_anndata.obsm["frame"] = pd.DataFrame({"u": [0.0, 1.0, 2.0, 3.0]}, index=fixed_sample_anndata.obs_names)
+    fixed_sample_anndata.uns["images"] = {"hires": np.zeros((2, 2))}
+    source = AnnDataSource(adata=fixed_sample_anndata, sticky_selection=False)
+    store = source._adata_store
+    adata = source.get("obs", return_type="anndata")
+
+    adata.obsm["frame"]["u"] = 1.0
+    assert list(store.obsm["frame"]["u"]) == [0.0, 1.0, 2.0, 3.0]
+
+    assert np.shares_memory(adata.uns["images"]["hires"], store.uns["images"]["hires"])
+    with pytest.raises(ValueError, match="read-only"):
+        adata.uns["images"]["hires"][:] = 1
+    adata.uns["images"]["lowres"] = np.ones(1)
+    assert "lowres" not in store.uns["images"]
 
 
 def test_get_anndata_sample(sample_anndata):
