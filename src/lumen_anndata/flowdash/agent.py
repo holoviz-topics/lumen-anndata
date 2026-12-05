@@ -10,6 +10,7 @@ from lumen.agent.authoring import _place, _test_run
 from lumen.agent.data import lint
 from lumen.ai.agents.sql import format_exploration_result
 from lumen.flowdash import SQL_ID
+from lumen.flowdash.app import COMPONENT_TOOLS
 from lumen.flowdash.nodes import effective_limit, primed_result
 from lumen.pipeline import Pipeline
 from panel_flowdash.agent import FlowDashDeps, OperationError
@@ -22,6 +23,15 @@ from .nodes import (
 
 # Lumen's own tools (add_chart, the node listing) find pipelines through these ports.
 _graph.PIPELINE_PORTS.update(PIPELINE_PORTS)
+
+# The node each tool places, so listing its component as sensitive holds the tool back
+# for approval, as it does Lumen's own placing tools.
+COMPONENT_TOOLS.update({
+    "add_manifold_map": MANIFOLD_MAP_ID,
+    "add_leiden": LEIDEN_ID,
+    "add_tracksplot": TRACKSPLOT_ID,
+    "add_clustermap": CLUSTERMAP_ID,
+})
 
 INSTRUCTIONS = f"""
 ## Single-cell data (AnnData)

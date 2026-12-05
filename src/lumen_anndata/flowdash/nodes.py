@@ -20,9 +20,10 @@ from hv_anndata import register as register_anndata_interface
 from lumen.flowdash.nodes import (
     PIPELINE_TYPE, SOURCE_TYPE, LumenNode, effective_limit, table_pipeline,
 )
+from lumen.flowdash.results import derive
 from lumen.pipeline import Pipeline
 from lumen.transforms.base import Iloc
-from lumen.transforms.sql import SQLFilter, SQLLimit
+from lumen.transforms.sql import SQLLimit
 from lumen.util import get_dataframe_schema
 from panel_flowdash import register
 from panel_flowdash.dataflow_engine import failure_text
@@ -248,10 +249,13 @@ class ManifoldMapNode(AnnDataNode):
         if ids is None:
             sql = base
         elif ids:
-            sql = SQLFilter(conditions=[("obs_id", ids)]).apply(base)
+            sql = f'{base} WHERE "obs_id" IN (SELECT "obs_id" FROM "{source.ids_table(ids)}")'
         else:
-            sql = f"SELECT * FROM ({base}) WHERE FALSE"
-        return source.create_sql_expr_source({**source.tables, SELECTION_TABLE: sql})
+            sql = f"{base} WHERE FALSE"
+        # A query over obs rather than a copy of the cells. As a derived table, a SQL node
+        # reading it inlines this selection's query, not whichever selection last defined
+        # the connection's view of that name.
+        return derive(source, SELECTION_TABLE, sql)
 
     def _select(self, view, expr):
         adata = self._adata_shown

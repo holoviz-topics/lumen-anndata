@@ -104,6 +104,44 @@ def test_manifold_map_selected_source_follows_the_selection(cells, dendritic):
     assert _counted(ManifoldMapNode(pipeline=dendritic).selected_source()) == 240
 
 
+def test_concurrent_readers_of_two_selections_share_one_copy_of_the_cells(source, cells, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from lumen.flowdash.nodes import compile_sql
+
+    names = [str(obs_id) for obs_id in pipeline_adata(cells).obs_names]
+    first, second = ManifoldMapNode(pipeline=cells), ManifoldMapNode(pipeline=cells)
+    copies = []
+    monkeypatch.setattr(AnnDataSource, "_register_tables", lambda self, tables: copies.extend(tables))
+
+    def count(i):
+        k = (100, 600)[i % 2]
+        selection = (first, second)[i % 2]._cells_source(names[:k])
+        result = compile_sql(selection, "SELECT COUNT(*) AS n FROM selected_cells", f"count_{i}")
+        return k, int(result.data["n"].iloc[0])
+
+    with ThreadPoolExecutor(8) as pool:
+        counts = list(pool.map(count, range(32)))
+
+    assert all(k == n for k, n in counts)
+    assert copies == []
+    # Each set of cell ids is registered once, however many sources read it.
+    assert sum(name.startswith("_obs_ids_") for name in source._registrations[1]) == 2
+
+
+def test_only_the_latest_id_tables_stay_registered(source, monkeypatch):
+    from lumen_anndata import source as source_module
+
+    monkeypatch.setattr(source_module, "MAX_ID_TABLES", 2)
+    first = source.ids_table(["a"])
+    assert source.ids_table(["a"]) == first
+    source.ids_table(["b"])
+    source.ids_table(["c"])
+    tables = set(source.execute("SELECT view_name FROM duckdb_views()")["view_name"])
+    assert first not in tables and first not in source._registrations[1]
+    assert source.execute(f'SELECT * FROM "{source.ids_table(["c"])}"')["obs_id"].tolist() == ["c"]
+
+
 def test_manifold_map_reports_an_unknown_colour(cells):
     node = ManifoldMapNode(pipeline=cells, color_by="nope")
     assert node._error.startswith("No color by 'nope'")
@@ -211,3 +249,22 @@ async def test_a_sql_node_on_a_map_follows_its_selection(ctx):
     assert total() == len(node.selected().data) < 700
     with pytest.raises(ModelRetry, match="No manifold map 'cells'"):
         await add_selection_sql(ctx, "cells", "nope", sql)
+
+
+@pytest.mark.parametrize("sensitive, held", [
+    ([], set()),
+    ([LEIDEN_ID], {"add_leiden"}),
+    ([CLUSTERMAP_ID, TRACKSPLOT_ID], {"add_clustermap", "add_tracksplot"}),
+    (["AnnData/*"], {"add_manifold_map", "add_leiden", "add_tracksplot", "add_clustermap"}),
+])
+def test_a_sensitive_anndata_component_holds_back_the_tool_placing_it(adata, tmp_path, sensitive, held):
+    from lumen_anndata.flowdash.app import build_routes
+
+    app = build_routes(
+        [adata.copy()], db_path=tmp_path / "dash.db", agent_model="test", seed=False,
+        agent_sensitive_components=sensitive,
+    )["/"]()
+    session = app.agent_session
+    tools = ("add_manifold_map", "add_leiden", "add_tracksplot", "add_clustermap", "add_selection_sql")
+    for policy in (session.approval_policy(), *(runner.approval_policy for runner in session.runners)):
+        assert {tool for tool in tools if policy.requires_approval(tool, {})} == held
