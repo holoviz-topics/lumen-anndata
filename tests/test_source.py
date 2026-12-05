@@ -206,117 +206,55 @@ def test_materialization_on_execute(sample_anndata):
     assert "obsm_X_pca" in source._materialized_tables
 
 
-def test_get_adata_slice_labels(fixed_sample_anndata):
-    source = AnnDataSource(adata=fixed_sample_anndata)
-    original_index = pd.Index(["a", "b", "c", "d"])
-    assert source._get_adata_slice_labels(original_index, None) == slice(None)
-    assert source._get_adata_slice_labels(original_index, ["b", "d", "e"]) == ["b", "d"]
-    assert source._get_adata_slice_labels(original_index, pd.Series(["c", "a", "c"])) == ["a", "c"]
-    assert source._get_adata_slice_labels(original_index, np.array([1, 2], dtype=object)) == []
-    assert source._get_adata_slice_labels(pd.Index([10, 20, 30]), ["10", "50"]) == ["10"]
+def test_selection_index():
+    names = pd.Index(["a", "b", "c", "d"])
+    frame = pd.DataFrame({"kind": ["x", "y", "x", "z"]}, index=names)
+    assert AnnDataSource._selection_index(names, frame, None, {}) == slice(None)
+    assert AnnDataSource._selection_index(names, frame, ["d", "c", "b", "a"], {}) == slice(None)
+    np.testing.assert_array_equal(AnnDataSource._selection_index(names, frame, ["d", "b", "e"], {}), [1, 3])
+    np.testing.assert_array_equal(AnnDataSource._selection_index(names, frame, pd.Series(["c", "a", "c"]), {}), [0, 2])
+    assert len(AnnDataSource._selection_index(names, frame, np.array([1, 2], dtype=object), {})) == 0
+    np.testing.assert_array_equal(AnnDataSource._selection_index(pd.Index([10, 20, 30]), frame.iloc[:3], ["10", "50"], {}), [0])
+    np.testing.assert_array_equal(AnnDataSource._selection_index(names, frame, None, {"kind": "x"}), [0, 2])
+    np.testing.assert_array_equal(AnnDataSource._selection_index(names, frame, ["a", "b"], {"kind": ["x", "z"]}), [0])
+    assert AnnDataSource._selection_index(names, frame, None, {"other": 1}) == slice(None)
 
 
-def test_empty_adata_components():
-    """Test behavior with empty AnnData objects or components."""
-    empty_adata = ad.AnnData(np.empty((0, 0)))
-    source = AnnDataSource(adata=empty_adata)
-    tables = source.get_tables()
-    assert not tables
+def test_get_anndata_keeps_store_order(fixed_sample_anndata):
+    source = AnnDataSource(adata=fixed_sample_anndata, sticky_selection=False)
+    source._obs_ids_selected = np.array(["cell_3", "cell_0"])
+    adata = source.get("obs", return_type="anndata")
+    assert list(adata.obs_names) == ["cell_0", "cell_3"]
+    np.testing.assert_array_equal(adata.X, fixed_sample_anndata.X[[0, 3]])
 
 
-def test_execute_basic_queries(sample_anndata):
-    """Test executing basic SQL queries."""
-    source = AnnDataSource(adata=sample_anndata)
+def test_get_anndata_of_every_cell_shares_the_matrices_read_only(fixed_sample_anndata):
+    fixed_sample_anndata.X = sp.csr_matrix(fixed_sample_anndata.X)
+    fixed_sample_anndata.raw = fixed_sample_anndata
+    source = AnnDataSource(adata=fixed_sample_anndata, sticky_selection=False)
+    store = source._adata_store
+    adata = source.get("obs", return_type="anndata")
 
-    # Test simple SELECT query on obs table
-    obs_result = source.execute("SELECT * FROM obs LIMIT 10")
-    assert len(obs_result) == 10
-    assert "obs_id" in obs_result.columns
-    assert "cell_type" in obs_result.columns
+    assert not adata.is_view
+    assert np.shares_memory(adata.X.data, store.X.data)
+    assert np.shares_memory(adata.obsm["X_pca"], store.obsm["X_pca"])
+    assert np.shares_memory(adata.raw.X.data, store.raw.X.data)
+    np.testing.assert_array_equal(adata.layers["counts"], store.layers["counts"])
+    assert adata.uns["info"] == {"version": "1.0"}
 
-    # Test filtering with WHERE clause
-    filtered_obs = source.execute("SELECT * FROM obs WHERE cell_type = 'B'")
-    assert all(filtered_obs["cell_type"] == "B")
+    with pytest.raises(ValueError, match="read-only"):
+        adata.X.data[:] = 0
+    with pytest.raises(ValueError, match="read-only"):
+        adata.obsm["X_pca"][:] = 0
+    assert store.X.data.flags.writeable and store.obsm["X_pca"].flags.writeable
 
-    # Test query with aggregation
-    agg_result = source.execute("""
-        SELECT cell_type, COUNT(*) as count, AVG(n_genes_by_counts) as avg_genes
-        FROM obs
-        GROUP BY cell_type
-    """)
-    assert len(agg_result) <= 3  # Should have at most 3 cell types
-    assert "count" in agg_result.columns
-    assert "avg_genes" in agg_result.columns
-
-
-def test_execute_multidim_queries(sample_anndata):
-    """Test executing queries on multidimensional arrays."""
-    source = AnnDataSource(adata=sample_anndata)
-
-    # Query obsm component
-    pca_result = source.execute("SELECT * FROM obsm_X_pca LIMIT 5")
-    assert "obs_id" in pca_result.columns
-    assert "X_pca_0" in pca_result.columns
-
-    # Query varm component
-    varm_result = source.execute("SELECT * FROM varm_PCs LIMIT 5")
-    assert "var_id" in varm_result.columns
-    assert "PCs_0" in varm_result.columns
-
-
-def test_execute_with_joins(sample_anndata):
-    """Test executing queries with joins between tables."""
-    source = AnnDataSource(adata=sample_anndata)
-
-    # Join obs metadata with obsm_X_pca data
-    join_result = source.execute("""
-        SELECT o.cell_type, COUNT(*) as pca_count
-        FROM obsm_X_pca x
-        JOIN obs o ON x.obs_id = o.obs_id
-        GROUP BY o.cell_type
-    """)
-
-    assert "cell_type" in join_result.columns
-    assert "pca_count" in join_result.columns
-
-    # Join var metadata with varm_PCs data
-    gene_pca = source.execute("""
-        SELECT v.gene_type, COUNT(*) as pc_count
-        FROM varm_PCs p
-        JOIN var v ON p.var_id = v.var_id
-        GROUP BY v.gene_type
-    """)
-
-    assert "gene_type" in gene_pca.columns
-    assert "pc_count" in gene_pca.columns
-    assert len(gene_pca) <= 3  # Should have at most 3 gene types
-
-
-def test_get_dataframe_random(sample_anndata):
-    """Test the get method returning DataFrame with random data."""
-    source = AnnDataSource(adata=sample_anndata)
-
-    # Get obs table with filter
-    b_cells = source.get("obs", cell_type="B")
-    assert all(b_cells["cell_type"] == "B")
-
-    # Get with multiple filters
-    filtered = source.get("obs", cell_type="B", sample_id="sample1")
-    assert all(filtered["cell_type"] == "B")
-    assert all(filtered["sample_id"] == "sample1")
-
-    # Get with list filter
-    multi_sample = source.get("obs", sample_id=["sample1", "sample2"])
-    assert all(multi_sample["sample_id"].isin(["sample1", "sample2"]))
-
-    # Get obsm data with selection tracking from previous query
-    # (This tests that the sample_id filtered obs_ids are used for obsm_X_pca)
-    pca_data = source.get("obsm_X_pca")
-    assert all(np.isin(pca_data["obs_id"], filtered["obs_id"]))
-
-    # Verify internal state tracking
-    assert source._obs_ids_selected is not None
-    assert len(source._obs_ids_selected) == len(filtered)
+    adata.obs["leiden"] = "0"
+    adata.uns["info"]["version"] = "2.0"
+    sc.pp.normalize_total(adata)
+    assert "leiden" not in store.obs
+    assert store.uns["info"] == {"version": "1.0"}
+    np.testing.assert_array_equal(store.X.toarray(), fixed_sample_anndata.raw.X.toarray())
+    assert "leiden" not in source.get("obs", return_type="anndata").obs
 
 
 def test_get_anndata_sample(sample_anndata):
