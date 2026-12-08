@@ -77,6 +77,8 @@ class RankGenesGroupsTracksplotPanel(AnnDataPanel):
     view_type = "rank_genes_groups_tracksplot"
 
     def _compute_required(self) -> bool:
+        # The source's AnnData may be shared by every session; rank a copy.
+        self.adata = self.adata.copy()
         sc.tl.rank_genes_groups(self.adata, groupby=self.groupby)
 
     def _render_visualization(self):
