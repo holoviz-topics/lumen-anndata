@@ -7,6 +7,7 @@ from pathlib import Path
 import anndata as ad
 import numpy as np
 import pandas as pd
+import panel as pn
 import param
 import pytest
 import scanpy as sc
@@ -546,12 +547,15 @@ def sessions(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(AnnDataSource, "_opened", {})
     monkeypatch.setattr(AnnDataSource, "_session_temp_files", {})
+    monkeypatch.setattr(AnnDataSource, "_process_temp_files", set())
+    monkeypatch.setattr(state, "_on_session_destroyed", [])
     docs = {}
 
     class Sessions:
         def open(self, id):
             context = _SessionContext(id)
             doc = Document()
+            # Stands in for the session context of a served document.
             doc._session_context = weakref.ref(context)
             docs[id] = (doc, context)
             return set_curdoc(doc)
@@ -649,3 +653,44 @@ def test_an_uploaded_file_is_kept_when_its_session_closes(sessions, fixed_sample
 
     assert source._lumen_filename in AnnDataSource._opened
     assert Path(source._lumen_filename).exists()
+
+
+def test_a_derived_source_with_new_data_does_not_replace_an_opened_file(sessions, fixed_sample_anndata, tmp_path):
+    path = str(tmp_path / "atlas.h5ad")
+    fixed_sample_anndata.write_h5ad(path)
+    source = AnnDataSource(adata=path)
+
+    with sessions.open("a"):
+        derived = source.create_sql_expr_source(tables={}, adata=fixed_sample_anndata[:2].copy())
+    sessions.destroy("a")
+
+    assert derived._adata_store.n_obs == 2
+    with sessions.open("b"):
+        reopened = AnnDataSource(adata=path)
+    assert reopened._adata_store.n_obs == 4
+
+
+def test_a_session_registers_one_cleanup_for_all_its_temp_files(sessions, fixed_sample_anndata, sample_anndata):
+    with sessions.open("a"):
+        doc = pn.state.curdoc
+        first = AnnDataSource(adata=fixed_sample_anndata)
+        second = AnnDataSource(adata=sample_anndata)
+    temps = [first._lumen_filename, second._lumen_filename]
+    assert temps[0] != temps[1]
+    assert len(doc.callbacks.session_destroyed_callbacks) == 1
+
+    sessions.destroy("a")
+
+    for temp in temps:
+        assert temp not in AnnDataSource._opened
+        assert not Path(temp).exists()
+
+
+def test_temp_files_written_outside_a_session_are_deleted_at_exit(sessions, fixed_sample_anndata):
+    source = AnnDataSource(adata=fixed_sample_anndata)
+    temp = source._lumen_filename
+    assert AnnDataSource._process_temp_files == {temp}
+
+    AnnDataSource._cleanup_process_temp_files()
+
+    assert not Path(temp).exists()

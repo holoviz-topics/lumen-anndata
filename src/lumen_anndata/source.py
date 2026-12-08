@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import tempfile
 import threading
@@ -82,9 +83,11 @@ class AnnDataSource(DuckDBSource):
 
     _opened = {}  # Track files: {filename: (adata_object, is_temporary)}
 
-    # Temporary files written while serving a session, by session id. Each is closed and
-    # deleted when its session is destroyed; files opened from disk stay in _opened.
+    # Temporary files written while serving a session, by session id. Each is dropped from
+    # _opened and deleted when its session is destroyed; files opened from disk stay in _opened.
     _session_temp_files: dict[str, set[str]] = {}
+    # Temporary files written outside a session, deleted when the process exits.
+    _process_temp_files: set[str] = set()
     _session_lock = threading.Lock()
 
     def __init__(self, **params: Any):
@@ -244,9 +247,12 @@ class AnnDataSource(DuckDBSource):
         """
         doc = pn.state.curdoc
         session = doc.session_context if doc else None
-        if session is None:
-            return
         with cls._session_lock:
+            if session is None:
+                if not cls._process_temp_files:
+                    atexit.register(cls._cleanup_process_temp_files)
+                cls._process_temp_files.add(filename)
+                return
             files = cls._session_temp_files.get(session.id)
             if files is None:
                 files = cls._session_temp_files[session.id] = set()
@@ -255,11 +261,18 @@ class AnnDataSource(DuckDBSource):
 
     @classmethod
     def _cleanup_temp_files(cls, session_context):
-        """Close and delete the temporary files written in the destroyed session."""
+        """Drop the temporary files written in the destroyed session from _opened and delete them."""
         with cls._session_lock:
             filenames = cls._session_temp_files.pop(session_context.id, set())
         for filename in filenames:
             cls._opened.pop(filename, None)
+            Path(filename).unlink(missing_ok=True)
+
+    @classmethod
+    def _cleanup_process_temp_files(cls):
+        with cls._session_lock:
+            filenames, cls._process_temp_files = cls._process_temp_files, set()
+        for filename in filenames:
             Path(filename).unlink(missing_ok=True)
 
     @staticmethod
@@ -805,8 +818,11 @@ class AnnDataSource(DuckDBSource):
             # Re-register obs and var tables with the new AnnData's data using utility method
             new_tables = source._prepare_obs_var_tables(adata)
             source._register_tables(new_tables)
-            is_temp = self._opened[source._lumen_filename][1]
-            self._opened[source._lumen_filename] = (adata, is_temp)
+            # Only a temporary file the new source wrote for itself takes the new object; a
+            # file opened from disk keeps its own data for every other source opening it.
+            filename = source._lumen_filename
+            if self._opened.get(filename, (None, False))[1]:
+                self._opened[filename] = (adata, True)
 
         # Refine selections based on what's actually present in the new tables
         obs_ids = self._obs_ids_selected
