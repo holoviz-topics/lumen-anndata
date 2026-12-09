@@ -5,9 +5,9 @@ import os
 
 from collections.abc import Sequence
 from functools import partial
-from unittest import mock
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pandas as pd
 
@@ -44,8 +44,20 @@ def load_adata(data: str | os.PathLike | Any) -> Any:
 
 
 def anndata_sources(data: Sequence[str | os.PathLike | Any]) -> list[AnnDataSource]:
-    """A source per dataset; one query never narrows another's, as views share them."""
-    return [AnnDataSource(adata=load_adata(item), sticky_selection=False) for item in data]
+    """
+    A source per dataset; one query never narrows another's, as views share
+    them. An .h5ad file is opened by its source, backed when it is large.
+    """
+    return [
+        AnnDataSource(
+            adata=str(item) if _is_h5ad_path(item) else load_adata(item), sticky_selection=False,
+        )
+        for item in data
+    ]
+
+
+def _is_h5ad_path(data: Any) -> bool:
+    return isinstance(data, (str, os.PathLike)) and Path(data).suffix == ".h5ad"
 
 
 # Columns a first map is coloured by, best first: annotated cell types, then clusters.

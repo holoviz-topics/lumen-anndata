@@ -50,6 +50,27 @@ map narrows the counts to the selection. Try asking the assistant "Take
 just the T cells, cluster them with Leiden and show the marker genes of each subtype". This
 needs Lumen's FlowDash integration and panel-flowdash, which are not released yet.
 
+### Large files
+
+An `AnnDataSource` given the path of an `.h5ad` file opens it backed when the file is at least
+`backed_threshold` bytes (256 MiB by default): obs, var and the embeddings are read into memory,
+while the expression matrix `X` stays on disk and is read when a gene or a group of cells needs it.
+Pass `backed=True` or `backed=False` to choose the mode yourself.
+
+```python
+from lumen_anndata.source import AnnDataSource
+
+atlas = AnnDataSource(adata="atlas.h5ad")                 # backed if the file is large
+atlas = AnnDataSource(adata="atlas.h5ad", backed=False)   # always in memory
+```
+
+Backed files open in a fraction of the time and keep the server's memory to the metadata, but the
+first read of a gene has to scan the whole matrix on disk when it is stored row by row (CSR), as
+most are. Gene columns are cached and shared by every session, and the genes of one figure are read
+in a single pass, so the cost is paid once per gene. Analyses that change the data, such as Leiden
+clustering or ranking marker genes, work on an in-memory copy of just the cells they are given;
+the file itself is never written. Pass an AnnData object instead of a path and its own mode is kept.
+
 ---
 ---
 

@@ -91,10 +91,28 @@ def sample_anndata():
     return adata
 
 
-def test_initialization(sample_anndata):
+@pytest.fixture(params=["in_memory", "backed"])
+def open_source(request, tmp_path):
+    """
+    Opens an AnnDataSource on an AnnData object: in memory, or backed from
+    an .h5ad file written from it.
+    """
+    def open_source(adata, **params):
+        if request.param == "in_memory":
+            return AnnDataSource(adata=adata, **params)
+        path = tmp_path / f"{len(list(tmp_path.glob('*.h5ad')))}.h5ad"
+        adata.write_h5ad(path)
+        source = AnnDataSource(adata=str(path), backed=True, **params)
+        assert source._adata_store.isbacked
+        return source
+
+    return open_source
+
+
+def test_initialization(sample_anndata, open_source):
     """Test initialization of AnnDataSource with various parameters."""
     # Test initialization with AnnData object
-    source = AnnDataSource(adata=sample_anndata)
+    source = open_source(sample_anndata)
 
     assert source._adata_store is not None
     assert source._component_registry, "Component registry should not be empty"
@@ -117,15 +135,15 @@ def test_initialization(sample_anndata):
     assert "gene_type" in var_df_sql.columns
 
     # Test initialization parameters
-    source_with_params = AnnDataSource(adata=sample_anndata, filter_in_sql=False)
+    source_with_params = open_source(sample_anndata, filter_in_sql=False)
     assert source_with_params.filter_in_sql is False
     assert source_with_params._obs_ids_selected is None  # Check initial selection state
     assert source_with_params._var_ids_selected is None
 
 
-def test_get_tables(sample_anndata):
+def test_get_tables(sample_anndata, open_source):
     """Test the get_tables method."""
-    source = AnnDataSource(adata=sample_anndata)
+    source = open_source(sample_anndata)
 
     expected_tables = {
         "obs",
@@ -141,8 +159,8 @@ def test_get_tables(sample_anndata):
     assert set(materialized_tables) == {"obs", "var"}
 
 
-def test_execute_basic_queries_fixed(fixed_sample_anndata):
-    source = AnnDataSource(adata=fixed_sample_anndata)
+def test_execute_basic_queries_fixed(fixed_sample_anndata, open_source):
+    source = open_source(fixed_sample_anndata)
     obs_result = source.execute("SELECT * FROM  obs WHERE cell_type = 'B' ORDER BY obs_id")
     expected_obs_b = fixed_sample_anndata.obs[fixed_sample_anndata.obs["cell_type"] == "B"].copy()
     expected_obs_b["obs_id"] = expected_obs_b.index.astype(str)
@@ -158,8 +176,8 @@ def test_execute_basic_queries_fixed(fixed_sample_anndata):
     pd.testing.assert_frame_equal(agg_result.reset_index(drop=True), expected_agg.reset_index(drop=True), check_dtype=False, check_categorical=False)
 
 
-def test_get_fixed_dataframe(fixed_sample_anndata):
-    source = AnnDataSource(adata=fixed_sample_anndata)
+def test_get_fixed_dataframe(fixed_sample_anndata, open_source):
+    source = open_source(fixed_sample_anndata)
 
     # Get obs table with filter
     b_cells_df = source.get("obs", cell_type="B")
@@ -177,8 +195,8 @@ def test_get_fixed_dataframe(fixed_sample_anndata):
     assert len(source._obs_ids_selected) == 0
 
 
-def test_get_anndata(fixed_sample_anndata):
-    source = AnnDataSource(adata=fixed_sample_anndata)
+def test_get_anndata(fixed_sample_anndata, open_source):
+    source = open_source(fixed_sample_anndata)
 
     # Filter obs to 'B' cells
     b_cell_ids = fixed_sample_anndata.obs_names[fixed_sample_anndata.obs["cell_type"] == "B"].tolist()
@@ -202,8 +220,8 @@ def test_get_anndata(fixed_sample_anndata):
     assert no_obs_adata.n_vars == fixed_sample_anndata.n_vars
 
 
-def test_materialization_on_execute(sample_anndata):
-    source = AnnDataSource(adata=sample_anndata)
+def test_materialization_on_execute(sample_anndata, open_source):
+    source = open_source(sample_anndata)
     assert "obsm_X_pca" not in source._materialized_tables
     source.execute("SELECT * FROM obsm_X_pca LIMIT 1")
     assert "obsm_X_pca" in source._materialized_tables
@@ -228,9 +246,9 @@ def test_empty_adata_components():
     assert not tables
 
 
-def test_execute_basic_queries(sample_anndata):
+def test_execute_basic_queries(sample_anndata, open_source):
     """Test executing basic SQL queries."""
-    source = AnnDataSource(adata=sample_anndata)
+    source = open_source(sample_anndata)
 
     # Test simple SELECT query on obs table
     obs_result = source.execute("SELECT * FROM obs LIMIT 10")
@@ -253,9 +271,9 @@ def test_execute_basic_queries(sample_anndata):
     assert "avg_genes" in agg_result.columns
 
 
-def test_execute_multidim_queries(sample_anndata):
+def test_execute_multidim_queries(sample_anndata, open_source):
     """Test executing queries on multidimensional arrays."""
-    source = AnnDataSource(adata=sample_anndata)
+    source = open_source(sample_anndata)
 
     # Query obsm component
     pca_result = source.execute("SELECT * FROM obsm_X_pca LIMIT 5")
@@ -268,9 +286,9 @@ def test_execute_multidim_queries(sample_anndata):
     assert "PCs_0" in varm_result.columns
 
 
-def test_execute_with_joins(sample_anndata):
+def test_execute_with_joins(sample_anndata, open_source):
     """Test executing queries with joins between tables."""
-    source = AnnDataSource(adata=sample_anndata)
+    source = open_source(sample_anndata)
 
     # Join obs metadata with obsm_X_pca data
     join_result = source.execute("""
@@ -296,9 +314,9 @@ def test_execute_with_joins(sample_anndata):
     assert len(gene_pca) <= 3  # Should have at most 3 gene types
 
 
-def test_get_dataframe_random(sample_anndata):
+def test_get_dataframe_random(sample_anndata, open_source):
     """Test the get method returning DataFrame with random data."""
-    source = AnnDataSource(adata=sample_anndata)
+    source = open_source(sample_anndata)
 
     # Get obs table with filter
     b_cells = source.get("obs", cell_type="B")
@@ -323,9 +341,9 @@ def test_get_dataframe_random(sample_anndata):
     assert len(source._obs_ids_selected) == len(filtered)
 
 
-def test_get_anndata_sample(sample_anndata):
+def test_get_anndata_sample(sample_anndata, open_source):
     """Test the get method returning AnnData."""
-    source = AnnDataSource(adata=sample_anndata)
+    source = open_source(sample_anndata)
 
     # First filter the obs table to establish a selection
     source.get("obs", cell_type="T")
@@ -351,9 +369,9 @@ def test_get_anndata_sample(sample_anndata):
     assert filtered_adata_2.n_vars < sample_anndata.n_vars
 
 
-def test_chained_filtering(sample_anndata):
+def test_chained_filtering(sample_anndata, open_source):
     """Test the effect of chained filtering operations."""
-    source = AnnDataSource(adata=sample_anndata)
+    source = open_source(sample_anndata)
 
     # Select T cells
     t_cells = source.get("obs", cell_type="T")
@@ -376,11 +394,11 @@ def test_chained_filtering(sample_anndata):
     assert len(pca_data) == verification["count"].iloc[0]
 
 
-def test_get_with_sql_transforms(sample_anndata):
+def test_get_with_sql_transforms(sample_anndata, open_source):
     """Test the get method with SQL transforms."""
     from lumen.transforms import SQLFilter
 
-    source = AnnDataSource(adata=sample_anndata)
+    source = open_source(sample_anndata)
 
     # Define a SQL transform to add a WHERE clause
     sql_filter = SQLFilter(conditions=[("cell_type", "B")])
@@ -395,9 +413,9 @@ def test_get_with_sql_transforms(sample_anndata):
     assert all(combined["sample_id"] == "sample1")
 
 
-def test_create_sql_expr_source_with_modified_adata(fixed_sample_anndata):
+def test_create_sql_expr_source_with_modified_adata(fixed_sample_anndata, open_source):
     """Test creating a new source with modified AnnData preserves modifications."""
-    source = AnnDataSource(adata=fixed_sample_anndata)
+    source = open_source(fixed_sample_anndata)
 
     new_source = source.create_sql_expr_source({"obs_b": "SELECT * FROM obs WHERE cell_type = 'B'"})
 
@@ -425,9 +443,9 @@ def test_create_sql_expr_source_with_modified_adata(fixed_sample_anndata):
     assert not obs_b_df.empty
 
 
-def test_create_sql_expr_source_updates_component_registry(fixed_sample_anndata):
+def test_create_sql_expr_source_updates_component_registry(fixed_sample_anndata, open_source):
     """Test that component registry is updated when creating source with modified adata."""
-    source = AnnDataSource(adata=fixed_sample_anndata)
+    source = open_source(fixed_sample_anndata)
 
     # Get initial state
     initial_obs_columns = set(source._component_registry["obs"]["obj_ref"].columns)
@@ -450,9 +468,9 @@ def test_create_sql_expr_source_updates_component_registry(fixed_sample_anndata)
     assert "test_col" in column_names
 
 
-def test_create_sql_expr_source(fixed_sample_anndata):
+def test_create_sql_expr_source(fixed_sample_anndata, open_source):
     """Test creating a new source with SQL expressions."""
-    source = AnnDataSource(adata=fixed_sample_anndata)
+    source = open_source(fixed_sample_anndata)
 
     # Create a new source with a SQL expression for specific sample
     new_source = source.create_sql_expr_source({"new_table": "SELECT * FROM obs WHERE sample_name = '1262C'"})
@@ -505,10 +523,10 @@ class TestOperation(AnnDataOperation):
         return adata
 
 
-def test_operation_persisted(fixed_sample_anndata):
+def test_operation_persisted(fixed_sample_anndata, open_source):
     """Test that operations are persisted in the new source."""
 
-    source = AnnDataSource(adata=fixed_sample_anndata, operations=[TestOperation.instance(), TestOperation.instance(some_value=100)])
+    source = open_source(fixed_sample_anndata, operations=[TestOperation.instance(), TestOperation.instance(some_value=100)])
     assert "test_42" in source.get("obs", return_type="anndata").obs.columns
     assert "test_100" in source.get("obs", return_type="anndata").obs.columns
 
@@ -594,7 +612,7 @@ def test_closing_a_session_keeps_a_file_opened_from_disk(sessions, h5ad_reads, f
         source.create_sql_expr_source({"obs": "SELECT * FROM obs"})
     sessions.destroy("a")
 
-    assert path in AnnDataSource._opened
+    assert (path, False) in AnnDataSource._opened
     with sessions.open("b"):
         derived = source.create_sql_expr_source({"obs": "SELECT * FROM obs"})
     assert derived.execute("SELECT COUNT(*) AS n FROM obs")["n"].iloc[0] == 4
@@ -620,18 +638,18 @@ def test_closing_a_session_removes_only_its_own_temp_files(sessions, fixed_sampl
     with sessions.open("b"):
         source_b = AnnDataSource(adata=sample_anndata)
     temp_a, temp_b = source_a._lumen_filename, source_b._lumen_filename
-    assert AnnDataSource._opened[temp_a][1] and AnnDataSource._opened[temp_b][1]
+    assert AnnDataSource._opened[(temp_a, False)][1] and AnnDataSource._opened[(temp_b, False)][1]
 
     sessions.destroy("a")
 
-    assert temp_a not in AnnDataSource._opened
+    assert (temp_a, False) not in AnnDataSource._opened
     assert not Path(temp_a).exists()
-    assert temp_b in AnnDataSource._opened
+    assert (temp_b, False) in AnnDataSource._opened
     assert Path(temp_b).exists()
 
     sessions.destroy("b")
 
-    assert temp_b not in AnnDataSource._opened
+    assert (temp_b, False) not in AnnDataSource._opened
     assert not Path(temp_b).exists()
 
 
@@ -643,7 +661,7 @@ def test_a_temp_file_written_outside_a_session_outlives_closed_sessions(sessions
         source.create_sql_expr_source({"obs": "SELECT * FROM obs"})
     sessions.destroy("a")
 
-    assert temp in AnnDataSource._opened
+    assert (temp, False) in AnnDataSource._opened
     assert Path(temp).exists()
 
 
@@ -652,7 +670,7 @@ def test_an_uploaded_file_is_kept_when_its_session_closes(sessions, fixed_sample
         source = AnnDataSource(adata=fixed_sample_anndata, uploaded_filename="upload.h5ad")
     sessions.destroy("a")
 
-    assert source._lumen_filename in AnnDataSource._opened
+    assert (source._lumen_filename, False) in AnnDataSource._opened
     assert Path(source._lumen_filename).exists()
 
 
@@ -683,7 +701,7 @@ def test_a_session_registers_one_cleanup_for_all_its_temp_files(sessions, fixed_
     sessions.destroy("a")
 
     for temp in temps:
-        assert temp not in AnnDataSource._opened
+        assert (temp, False) not in AnnDataSource._opened
         assert not Path(temp).exists()
 
 

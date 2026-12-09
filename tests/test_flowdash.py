@@ -1,5 +1,7 @@
 """lumen-anndata's FlowDash nodes, agent tools and starter dashboard."""
 
+import hashlib
+
 from types import SimpleNamespace
 
 import pytest
@@ -35,9 +37,19 @@ def adata():
     return sc.datasets.pbmc68k_reduced()
 
 
-@pytest.fixture
-def source(adata):
-    return AnnDataSource(adata=adata.copy(), sticky_selection=False)
+@pytest.fixture(params=["in_memory", "backed"])
+def source(request, adata, tmp_path):
+    """The cells in memory, or opened backed from a file that nothing may write to."""
+    if request.param == "in_memory":
+        yield AnnDataSource(adata=adata.copy(), sticky_selection=False)
+        return
+    path = tmp_path / "pbmc68k_reduced.h5ad"
+    adata.write_h5ad(path)
+    written = hashlib.sha256(path.read_bytes()).hexdigest()
+    source = AnnDataSource(adata=str(path), backed=True, sticky_selection=False)
+    assert source._adata_store.isbacked
+    yield source
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == written
 
 
 @pytest.fixture
