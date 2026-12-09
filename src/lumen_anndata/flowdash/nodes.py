@@ -316,7 +316,7 @@ class ManifoldMapNode(AnnDataNode):
                 adata, view.reduction, [view.color_by], dims=dims, size=size, dpi=EXPORT_DPI, theme="light",
             )
 
-        params = ("manifold_map", view.reduction, view.color_by, view.color_by_dim, palette and tuple(palette), dims, size)
+        params = ("manifold_map", view.reduction, view.color_by, view.color_by_dim, tuple(palette) if palette else None, dims, size)
         return Chart(png=static.cached_png(adata, params, render), node=ctx.node)
 
 

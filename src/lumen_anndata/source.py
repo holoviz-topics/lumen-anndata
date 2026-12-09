@@ -211,7 +211,7 @@ class AnnDataSource(DuckDBSource):
 
         # Used to access the *RAW* data saved on file; DO NOT use `get` method to retrieve the processed data!
         self._lumen_filename = adata_path
-        if adata_path in self._opened:
+        if adata_path in self._opened and not self._changed_on_disk(adata_path):
             self._adata_store = self._opened[adata_path][0]
             return False
         if isinstance(adata_obj, AnnData):
@@ -228,12 +228,22 @@ class AnnDataSource(DuckDBSource):
         if previous is not None and previous[0] is not adata:
             cache.evict(path)
         cls._opened[path] = (adata, is_temp)
+        cls._versions[path] = (*cls._stat(path), next(cls._generation))
+
+    @staticmethod
+    def _stat(path: str) -> tuple[int | None, int | None]:
         try:
             stat = os.stat(path)
-            on_disk = (stat.st_mtime_ns, stat.st_size)
         except OSError:
-            on_disk = (None, None)
-        cls._versions[path] = (*on_disk, next(cls._generation))
+            return (None, None)
+        return (stat.st_mtime_ns, stat.st_size)
+
+    @classmethod
+    def _changed_on_disk(cls, path: str) -> bool:
+        """Whether the opened file at ``path`` was rewritten since it was opened."""
+        version = cls._versions.get(path)
+        on_disk = cls._stat(path)
+        return version is not None and on_disk != (None, None) and on_disk != version[:2]
 
     @classmethod
     def _close(cls, path: str) -> None:
@@ -247,16 +257,15 @@ class AnnDataSource(DuckDBSource):
         The path and version of the opened file ``adata`` is, or None when it is
         not one (a view or a copy of one, or an AnnData no source opened). Results
         computed from ``adata`` and cached under this key are shared by every
-        session; the version changes whenever the path is opened again, so they
-        never outlive the data they came from.
+        session; the version changes whenever the path is opened again, including
+        after the file was rewritten on disk, so they never outlive the data they
+        came from.
         """
         for path, (opened, _) in list(cls._opened.items()):
             if opened is adata:
+                # None when the file was closed since the snapshot above.
                 version = cls._versions.get(path)
-                if version is None:
-                    cls._open(path, adata, cls._opened[path][1])
-                    version = cls._versions[path]
-                return (path, *version)
+                return None if version is None else (path, *version)
         return None
 
     def _create_temp_file(self, adata: AnnData) -> str:

@@ -32,13 +32,6 @@ class LRUCache:
     def __len__(self) -> int:
         return len(self._entries)
 
-    def __contains__(self, key: Hashable) -> bool:
-        return key in self._entries
-
-    @property
-    def nbytes(self) -> int:
-        return self._bytes
-
     def get(self, key: Hashable, default: Any = None) -> Any:
         with self._lock:
             if key not in self._entries:
@@ -109,10 +102,9 @@ def clear() -> None:
 
 def resolve(adata: Any) -> tuple[tuple | None, Any, np.ndarray | None]:
     """
-    The file key of the opened AnnData ``adata`` is, or is a view of; that
-    opened AnnData; and the positions of ``adata``'s cells in it, None when
-    ``adata`` is the opened AnnData itself. The key is None when ``adata`` is
-    not an opened file or a view of one.
+    Return ``(key, root, positions)``: the file key and opened AnnData that
+    ``adata`` is or views, and the positions of its cells in it (None for all),
+    or ``(None, adata, None)`` if it comes from no opened file.
     """
     from .source import AnnDataSource
 

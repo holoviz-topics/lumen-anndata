@@ -63,16 +63,16 @@ def test_lru_cache_drops_the_least_recently_used_entry():
     lru.set("b", b"2")
     lru.get("a")
     lru.set("c", b"3")
-    assert "a" in lru and "c" in lru and "b" not in lru
+    assert list(lru._entries) == ["a", "c"]
 
 
 def test_lru_cache_stays_under_its_byte_bound():
     lru = LRUCache(max_items=10, max_bytes=100)
     lru.set("a", np.zeros(8))  # 64 bytes
     lru.set("b", np.zeros(8))
-    assert "b" in lru and "a" not in lru and lru.nbytes == 64
+    assert list(lru._entries) == ["b"] and lru._bytes == 64
     lru.set("huge", np.zeros(100))
-    assert "huge" not in lru and "b" in lru
+    assert list(lru._entries) == ["b"]
 
 
 def test_lru_cache_evicts_by_key():
@@ -80,7 +80,7 @@ def test_lru_cache_evicts_by_key():
     lru.set(("x", 1), b"1")
     lru.set(("y", 1), b"22")
     lru.evict(lambda key: key[0] == "x")
-    assert len(lru) == 1 and lru.nbytes == 2
+    assert len(lru) == 1 and lru._bytes == 2
 
 
 def test_all_cells_returns_the_opened_anndata_without_slicing(atlas_path):
@@ -218,3 +218,101 @@ def test_embedding_figures_are_drawn_once_for_every_session(atlas_path, monkeypa
     node = EmbeddingFigureNode(pipeline=b_cells, color_by="cell_type")
     assert node._error is None and node._object.object != shown
     assert len(renders) == 4
+
+
+def test_a_file_rewritten_on_disk_is_read_again(atlas, atlas_path, column_reads):
+    from lumen_anndata.flowdash import static
+
+    source = AnnDataSource(adata=atlas_path)
+    old_key = AnnDataSource.file_key(source._adata_store)
+    old = static.gene_values(source._adata_store, "G0")
+
+    changed = atlas.copy()
+    changed.X = changed.X * 10
+    changed.write_h5ad(atlas_path)
+    refreshed = AnnDataSource(adata=atlas_path)
+
+    assert refreshed._adata_store is not source._adata_store
+    assert AnnDataSource.file_key(refreshed._adata_store) != old_key
+    np.testing.assert_array_equal(static.gene_values(refreshed._adata_store, "G0"), old * 10)
+    assert column_reads == [0, 0]
+
+    again = AnnDataSource(adata=atlas_path)
+    assert again._adata_store is refreshed._adata_store
+
+
+def test_a_closed_file_is_not_opened_again_by_its_key(atlas_path):
+    source = AnnDataSource(adata=atlas_path)
+    adata = source._adata_store
+    # A session closes the file while another thread holds the AnnData.
+    AnnDataSource._versions.pop(atlas_path)
+    assert AnnDataSource.file_key(adata) is None
+    assert atlas_path not in AnnDataSource._versions
+
+
+@pytest.fixture
+def ranked_atlas_path(atlas, tmp_path):
+    sc = pytest.importorskip("scanpy")
+    atlas.X = np.log1p(atlas.X.toarray())
+    sc.tl.rank_genes_groups(atlas, groupby="cell_type")
+    path = str(tmp_path / "ranked.h5ad")
+    atlas.write_h5ad(path)
+    return path
+
+
+@pytest.mark.parametrize("compute_required", [False, True])
+def test_the_tracksplot_panel_leaves_the_opened_anndata_alone(ranked_atlas_path, compute_required):
+    from lumen.pipeline import Pipeline
+
+    from lumen_anndata.views import RankGenesGroupsTracksplotPanel
+
+    source = AnnDataSource(adata=ranked_atlas_path)
+    shared = source._adata_store
+    before = set(shared.uns)
+    panel = RankGenesGroupsTracksplotPanel(
+        pipeline=Pipeline(source=source, table="obs"), groupby="cell_type", n_genes=2,
+        compute_required=compute_required,
+    )
+    assert type(panel.get_panel()).__name__ == "Matplotlib"
+    assert set(shared.uns) == before
+    assert set(panel.adata.uns) > before
+
+
+def test_leiden_clusters_a_copy_of_the_opened_anndata(atlas_path):
+    pytest.importorskip("leidenalg")
+    from lumen.pipeline import Pipeline
+
+    from lumen_anndata.analysis import LeidenComputation
+
+    source = AnnDataSource(adata=atlas_path)
+    shared = source._adata_store
+    pipeline = LeidenComputation.instance(resolution=0.5)(Pipeline(source=source, table="obs"), None)
+    assert "leiden_0.5" in pipeline.source._adata_store.obs
+    assert "leiden_0.5" not in shared.obs and "neighbors" not in shared.uns
+
+
+def test_a_map_export_is_drawn_once_per_view(atlas, tmp_path, monkeypatch):
+    pytest.importorskip("lumen.flowdash")
+    from lumen.flowdash.nodes import table_pipeline
+    from panel_flowdash.export import ExportContext
+
+    from lumen_anndata.flowdash import ManifoldMapNode, static
+
+    atlas.obs["batch"] = pd.Categorical(["a", "b"] * 20)
+    atlas_path = str(tmp_path / "batches.h5ad")
+    atlas.write_h5ad(atlas_path)
+    renders = []
+    png = static.png
+    monkeypatch.setattr(static, "png", lambda figure, **kw: renders.append(figure) or png(figure, **kw))
+
+    def export(color_by):
+        source = AnnDataSource(adata=atlas_path, sticky_selection=False)
+        node = ManifoldMapNode(pipeline=table_pipeline(source, "obs", 1000), color_by=color_by)
+        assert node._error is None, node._error
+        return node.__export__(ExportContext(node="map")).png
+
+    shown = export(color_by="cell_type")
+    assert export(color_by="cell_type") == shown
+    assert len(renders) == 1
+    assert export(color_by="batch") != shown
+    assert len(renders) == 2
