@@ -76,7 +76,7 @@ class AnnDataSource(DuckDBSource):
     # until the last source using it is garbage collected, so a source cached
     # across sessions keeps its file however it was first opened.
     # Finalizers can run during garbage collection inside a locked section, so
-    # they only queue a release; whoever holds the lock applies the queue.
+    # they only queue a release; the queue is applied once the lock is free.
     _refs: dict[str, int] = {}
     _released: deque[str] = deque()
     _lock = threading.Lock()
@@ -94,7 +94,7 @@ class AnnDataSource(DuckDBSource):
         self._obs_ids_selected = params.pop('_obs_ids_selected', None)
         self._var_ids_selected = params.pop('_var_ids_selected', None)
         self._lumen_filename = None
-        self._prepare_adata(adata, retain=not params.get("uploaded_filename"))
+        self._prepare_adata(adata)
 
         initial_mirrors = {}
         if self._adata_store:
@@ -165,7 +165,7 @@ class AnnDataSource(DuckDBSource):
             if table_name not in self.tables:
                 self.tables[table_name] = f"SELECT * FROM {table_name}"
 
-    def _prepare_adata(self, adata, retain: bool = False):
+    def _prepare_adata(self, adata):
         """Prepare AnnData object from file path or AnnData instance."""
         if isinstance(adata, (str, Path)):
             adata_path = str(adata)
@@ -179,6 +179,8 @@ class AnnDataSource(DuckDBSource):
             raise ValueError("Invalid 'adata' parameter: must be AnnData instance or path to .h5ad file.")
 
         # Used to access the *RAW* data saved on file; DO NOT use `get` method to retrieve the processed data!
+        # The file is read under the class-wide lock so concurrent sources never
+        # read it twice; this serialises reads of unrelated files too.
         with self._lock:
             if adata_path in self._opened:
                 self._adata_store = self._opened[adata_path][0]
@@ -187,12 +189,10 @@ class AnnDataSource(DuckDBSource):
                     self._adata_store = adata_obj
                 else:
                     self._adata_store = ad.read_h5ad(adata_path)
-                # A file kept for an upload is never deleted.
-                self._opened[adata_path] = (self._adata_store, is_temp and retain)
-            if retain:
-                self._refs[adata_path] = self._refs.get(adata_path, 0) + 1
-                weakref.finalize(self, type(self)._release, adata_path)
-            self._apply_releases()
+                self._opened[adata_path] = (self._adata_store, is_temp)
+            self._refs[adata_path] = self._refs.get(adata_path, 0) + 1
+            weakref.finalize(self, type(self)._release, adata_path)
+        self._drain_releases()
         self._lumen_filename = adata_path
 
     def _create_temp_file(self, adata: AnnData) -> str:
@@ -226,7 +226,11 @@ class AnnDataSource(DuckDBSource):
     def _release(cls, filename: str) -> None:
         """Drop one source's hold on *filename*; the last one closes it and deletes a temporary file."""
         cls._released.append(filename)
-        if cls._lock.acquire(blocking=False):
+        cls._drain_releases()
+
+    @classmethod
+    def _drain_releases(cls) -> None:
+        while cls._released and cls._lock.acquire(blocking=False):
             try:
                 cls._apply_releases()
             finally:
@@ -742,9 +746,13 @@ class AnnDataSource(DuckDBSource):
             # Re-register obs and var tables with the new AnnData's data using utility method
             new_tables = source._prepare_obs_var_tables(adata)
             source._register_tables(new_tables)
+            # Only a file written for this source may hold its own AnnData; a file
+            # shared with other sources keeps the object it was opened with.
             with self._lock:
-                is_temp = self._opened[source._lumen_filename][1]
-                self._opened[source._lumen_filename] = (adata, is_temp)
+                entry = self._opened.get(source._lumen_filename)
+                if entry is not None and entry[1]:
+                    self._opened[source._lumen_filename] = (adata, True)
+            self._drain_releases()
 
         # Refine selections based on what's actually present in the new tables
         obs_ids = self._obs_ids_selected
