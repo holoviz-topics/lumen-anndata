@@ -53,8 +53,10 @@ needs Lumen's FlowDash integration and panel-flowdash, which are not released ye
 ### Large files
 
 An `AnnDataSource` given the path of an `.h5ad` file opens it backed when the file is at least
-`backed_threshold` bytes (256 MiB by default): obs, var and the embeddings are read into memory,
-while the expression matrix `X` stays on disk and is read when a gene or a group of cells needs it.
+`backed_threshold` bytes (256 MiB by default): the expression matrix `X` stays on disk and is read
+when a gene or a group of cells needs it, while everything else (obs, var, the embeddings, but also
+layers, obsp and `raw` apart from `raw.X`) is read into memory. Backed mode saves the most when `X`
+is the bulk of the file; a counts layer as large as `X` or a large neighbour graph stays in memory.
 Pass `backed=True` or `backed=False` to choose the mode yourself.
 
 ```python
@@ -70,6 +72,19 @@ most are. Gene columns are cached and shared by every session, and the genes of 
 in a single pass, so the cost is paid once per gene. Analyses that change the data, such as Leiden
 clustering or ranking marker genes, work on an in-memory copy of just the cells they are given;
 the file itself is never written. Pass an AnnData object instead of a path and its own mode is kept.
+
+A file opened backed stays open, and locked by HDF5, for as long as it is served. To update it,
+write the new data to another file and move it over the old path, rather than writing it in place:
+
+```python
+import os
+
+adata.write_h5ad("atlas.h5ad.tmp")
+os.replace("atlas.h5ad.tmp", "atlas.h5ad")
+```
+
+New sessions then open the new file, while sessions already open keep reading the old one. Writing
+in place fails while the file is served, and from another process it can leave the file empty.
 
 ---
 ---

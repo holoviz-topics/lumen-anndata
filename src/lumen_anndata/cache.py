@@ -8,6 +8,7 @@ it is closed, as a session's temporary files are.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import sys
 import threading
@@ -88,16 +89,25 @@ FIGURES = LRUCache(max_items=256, max_bytes=128 * 2**20)
 
 CACHES = (GENE_COLUMNS, FIGURES)
 
+# A lock per opened file, by its key, held while reading genes not cached yet.
+_READING_LOCKS: dict[tuple, threading.Lock] = {}
+_READING_LOCKS_LOCK = threading.Lock()
+
 
 def evict(path: str) -> None:
     """Drop every entry computed from the file at ``path``, in every version."""
     for cache in CACHES:
         cache.evict(lambda key: key[0][0] == path)
+    with _READING_LOCKS_LOCK:
+        for key in [key for key in _READING_LOCKS if key[0] == path]:
+            del _READING_LOCKS[key]
 
 
 def clear() -> None:
     for cache in CACHES:
         cache.clear()
+    with _READING_LOCKS_LOCK:
+        _READING_LOCKS.clear()
 
 
 def resolve(adata: Any) -> tuple[tuple | None, Any, np.ndarray | None]:
@@ -152,18 +162,34 @@ def gene_columns(adata: Any, indices: list[int]) -> list[np.ndarray]:
         indices = [root.var_names.get_loc(adata.var_names[index]) for index in indices]
     indices = [int(index) for index in indices]
 
+    found = _cached_columns(key, indices)
+    if len(found) < len(set(indices)):
+        # Sessions missing genes of the same file read them one after another, so a
+        # gene two sessions ask for at once is read by the first and found by the second.
+        with _reading_lock(key):
+            found.update(_cached_columns(key, set(indices) - set(found)))
+            missing = sorted(set(indices) - set(found))
+            for index, column in zip(missing, _read_columns(root.X, missing) if missing else []):
+                column.setflags(write=False)
+                GENE_COLUMNS.set((key, "gene", index), column)
+                found[index] = column
+    columns = [found[index] for index in indices]
+    return columns if positions is None else [column[positions] for column in columns]
+
+
+def _cached_columns(key: tuple, indices: Any) -> dict[int, np.ndarray]:
     found = {}
     for index in set(indices):
         column = GENE_COLUMNS.get((key, "gene", index), _MISSING)
         if column is not _MISSING:
             found[index] = column
-    missing = sorted(set(indices) - set(found))
-    for index, column in zip(missing, _read_columns(root.X, missing)):
-        column.setflags(write=False)
-        GENE_COLUMNS.set((key, "gene", index), column)
-        found[index] = column
-    columns = [found[index] for index in indices]
-    return columns if positions is None else [column[positions] for column in columns]
+    return found
+
+
+def _reading_lock(key: tuple) -> threading.Lock:
+    """The lock held while reading genes of the opened file ``key`` that are not cached yet."""
+    with _READING_LOCKS_LOCK:
+        return _READING_LOCKS.setdefault(key, threading.Lock())
 
 
 def with_cached_genes(adata: Any) -> Any:
@@ -186,7 +212,9 @@ def with_cached_genes(adata: Any) -> Any:
     X = da.from_array(
         _GeneColumns(adata), chunks=(adata.n_obs, 1), asarray=False, fancy=False, meta=np.empty((0, 0)),
     )
-    return ad.AnnData(X=X, obs=adata.obs, var=adata.var, obsm=dict(adata.obsm), uns=dict(adata.uns))
+    return ad.AnnData(
+        X=X, obs=adata.obs, var=adata.var, obsm=dict(adata.obsm), uns=copy.deepcopy(dict(adata.uns)),
+    )
 
 
 class _GeneColumns:

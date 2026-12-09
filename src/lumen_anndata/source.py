@@ -91,12 +91,16 @@ class AnnDataSource(DuckDBSource):
     backed = param.Selector(default="auto", objects=["auto", True, False], doc="""
         Whether to open an .h5ad file backed, reading its expression matrix X
         from disk only when a gene or a subset of cells is needed, instead of
-        loading it into memory. obs, var and the embeddings are always read
-        into memory. Backed files start much faster and use far less memory,
-        but the first read of each gene scans the matrix on disk; gene columns
-        are cached across sessions afterwards. 'auto' opens a file backed when
-        it is at least ``backed_threshold`` bytes on disk. Ignored when
-        ``adata`` is an AnnData object, whose own mode is kept.""")
+        loading it into memory. Everything except X (and raw.X) is still read
+        into memory, including layers and obsp, so backed mode saves the most
+        when X is the bulk of the file. Backed files start much faster and use
+        far less memory, but the first read of each gene scans the matrix on
+        disk; gene columns are cached across sessions afterwards. A file opened
+        backed stays open and locked while it is served: replace it by writing
+        a new file and moving it over the old path with ``os.replace``, never
+        by writing it in place. 'auto' opens a file backed when it is at least
+        ``backed_threshold`` bytes on disk. Ignored when ``adata`` is an
+        AnnData object, whose own mode is kept.""")
 
     backed_threshold = param.Integer(default=256 * 2**20, bounds=(0, None), doc="""
         The size in bytes from which backed='auto' opens an .h5ad file backed.""")
@@ -265,6 +269,8 @@ class AnnDataSource(DuckDBSource):
     @classmethod
     def _open(cls, key: OpenKey, adata: AnnData, is_temp: bool) -> None:
         """Record ``adata`` as the AnnData opened from the file ``key`` names, with a new version."""
+        # A backed AnnData this replaces is not closed here: sessions may still hold it or
+        # views of it. h5py closes its file once the last of them is garbage collected.
         previous = cls._opened.get(key)
         if previous is not None and previous[0] is not adata:
             cache.evict(key[0])

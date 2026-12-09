@@ -1,6 +1,9 @@
 """Opening .h5ad files backed: the expression matrix stays on disk until a part of it is needed."""
 
 import hashlib
+import os
+import threading
+import time
 
 import anndata as ad
 import numpy as np
@@ -220,3 +223,65 @@ def test_a_manifold_map_node_colours_a_backed_file_by_a_gene(atlas_path):
     view.param.update(color_by_dim="cols", color_by="ENSG3")
     pn.panel(view).get_root()
     assert len(cache.GENE_COLUMNS) == 1
+
+
+def test_a_backed_file_replaced_on_disk_is_opened_again(atlas, atlas_path, tmp_path):
+    source = AnnDataSource(adata=atlas_path, backed=True)
+    old = source._adata_store
+    old_key = AnnDataSource.file_key(old)
+    before = cache.gene_column(old, 5)
+
+    # Written next to the file and moved over it, as the file is held open while it is served.
+    changed = atlas.copy()
+    changed.X = changed.X * 10
+    replacement = tmp_path / "atlas.h5ad.tmp"
+    changed.write_h5ad(replacement)
+    os.replace(replacement, atlas_path)
+    refreshed = AnnDataSource(adata=atlas_path, backed=True)
+
+    assert refreshed._adata_store is not old and refreshed._adata_store.isbacked
+    assert AnnDataSource.file_key(refreshed._adata_store) != old_key
+    np.testing.assert_allclose(cache.gene_column(refreshed._adata_store, 5), before * 10, rtol=1e-6)
+    assert AnnDataSource(adata=atlas_path, backed=True)._adata_store is refreshed._adata_store
+    # Sessions opened before the replacement keep reading the old file.
+    np.testing.assert_array_equal(old.X[:, 5].toarray().ravel(), before)
+    assert old[old.obs["cell_type"] == "T"].to_memory().n_obs == (atlas.obs["cell_type"] == "T").sum()
+
+
+def test_a_gene_two_sessions_ask_for_at_once_is_read_once(atlas_path, monkeypatch):
+    reads = []
+    read_columns = cache._read_columns
+
+    def slow_read(matrix, indices):
+        reads.append(list(indices))
+        time.sleep(0.2)
+        return read_columns(matrix, indices)
+
+    monkeypatch.setattr(cache, "_read_columns", slow_read)
+    adata = AnnDataSource(adata=atlas_path, backed=True)._adata_store
+    results = []
+    first = threading.Thread(target=lambda: results.append(cache.gene_column(adata, 4)))
+    second = threading.Thread(target=lambda: results.append(cache.gene_column(adata, 4)))
+    first.start()
+    while not reads:
+        time.sleep(0.01)
+    second.start()
+    first.join()
+    second.join()
+
+    assert reads == [[4]]
+    assert results[0] is results[1]
+
+
+def test_the_lazy_anndata_of_a_map_does_not_share_uns(atlas, tmp_path):
+    pytest.importorskip("dask")
+    atlas.uns["colors"] = {"cell_type": ["red", "blue", "green"]}
+    path = tmp_path / "atlas.h5ad"
+    atlas.write_h5ad(path)
+    adata = AnnDataSource(adata=str(path), backed=True)._adata_store
+
+    lazy = cache.with_cached_genes(adata)
+    lazy.uns["colors"]["cell_type"][0] = "black"
+    lazy.obs["added"] = 1
+    assert adata.uns["colors"]["cell_type"][0] == "red"
+    assert "added" not in adata.obs
