@@ -1,5 +1,7 @@
 """Holds fixtures and configuration for the test suite."""
 
+import contextlib
+
 import pytest
 
 from panel.config import panel_extension
@@ -63,3 +65,24 @@ def cache_cleanup():
     # Panel 1.11 moved the lru_cache to _resolve_modifiers_cached.
     getattr(Design, "_resolve_modifiers_cached", Design._resolve_modifiers).cache_clear()
     Design._cache.clear()
+
+
+@pytest.fixture
+def no_x_reads():
+    """A context manager failing any read of a backed X, or of a backed AnnData into memory."""
+    import anndata as ad
+
+    from anndata._core.sparse_dataset import BaseCompressedSparseDataset
+
+    def fail(*args, **kwargs):
+        raise AssertionError("X was read")
+
+    @contextlib.contextmanager
+    def guard():
+        with pytest.MonkeyPatch.context() as patch:
+            for method in ("__getitem__", "to_memory"):
+                patch.setattr(BaseCompressedSparseDataset, method, fail)
+            patch.setattr(ad.AnnData, "to_memory", fail)
+            yield
+
+    return guard

@@ -285,3 +285,80 @@ def test_the_lazy_anndata_of_a_map_does_not_share_uns(atlas, tmp_path):
     lazy.obs["added"] = 1
     assert adata.uns["colors"]["cell_type"][0] == "red"
     assert "added" not in adata.obs
+
+
+
+@pytest.fixture
+def graph_path(atlas, tmp_path):
+    """An atlas whose neighbors graph is already computed."""
+    import scanpy as sc
+
+    sc.pp.neighbors(atlas, use_rep="X_pca", n_neighbors=8, random_state=0)
+    path = tmp_path / "graph.h5ad"
+    atlas.write_h5ad(path)
+    return str(path)
+
+
+def _leiden_in_memory(path, **query):
+    from lumen_anndata.operations import LeidenOperation
+
+    cells = AnnDataSource(adata=ad.read_h5ad(path)).get("obs", return_type="anndata", **query)
+    return LeidenOperation.instance(resolution=0.5)(cells.copy())
+
+
+@pytest.mark.parametrize("query", [{}, {"cell_type": ["B", "T"]}], ids=["all_cells", "some_cells"])
+def test_leiden_on_a_backed_file_with_a_neighbors_graph_reads_no_x(graph_path, query, no_x_reads):
+    pytest.importorskip("leidenalg")
+    from lumen_anndata.operations import LeidenOperation
+
+    expected = _leiden_in_memory(graph_path, **query)
+    written = _digest(graph_path)
+    source = AnnDataSource(adata=graph_path, backed=True)
+    shared = source._adata_store
+    cells = source.get("obs", return_type="anndata", **query)
+
+    with no_x_reads():
+        clustered = LeidenOperation.instance(resolution=0.5).apply_to_copy(cells)
+    assert clustered.isbacked and clustered.filename == shared.filename
+    pd.testing.assert_series_equal(clustered.obs["leiden_0.5"], expected.obs["leiden_0.5"])
+    assert clustered.uns["leiden_0.5"]["params"]["resolution"] == 0.5
+    assert "leiden_0.5" not in shared.obs and "leiden_0.5" not in shared.uns
+
+    np.testing.assert_array_equal(clustered.X[:, :3].toarray(), expected.X[:, :3].toarray())
+    np.testing.assert_array_equal(writable_copy(clustered).raw.X.toarray(), expected.raw.X.toarray())
+    assert _digest(graph_path) == written
+
+
+def test_leiden_on_a_backed_file_without_a_neighbors_graph_clusters_a_copy(atlas_path):
+    pytest.importorskip("leidenalg")
+    from lumen_anndata.operations import LeidenOperation
+
+    source = AnnDataSource(adata=atlas_path, backed=True)
+    clustered = LeidenOperation.instance(resolution=0.5).apply_to_copy(source._adata_store)
+    assert not clustered.isbacked and "neighbors" in clustered.uns
+    assert "neighbors" not in source._adata_store.uns
+
+
+def test_the_leiden_analysis_on_a_backed_file_with_a_neighbors_graph_reads_no_x(graph_path, no_x_reads):
+    pytest.importorskip("leidenalg")
+    from lumen.pipeline import Pipeline
+
+    from lumen_anndata.analysis import LeidenComputation
+
+    def cluster(source):
+        source.get("obs", cell_type=["B", "T"])
+        return LeidenComputation.instance(resolution=0.5)(Pipeline(source=source, table="obs"), None).source
+
+    expected = cluster(AnnDataSource(adata=ad.read_h5ad(graph_path))).get("obs", return_type="anndata")
+    source = AnnDataSource(adata=graph_path, backed=True)
+    with no_x_reads():
+        clustered = cluster(source)
+        # Reads apply the operation again, which clusters the graph again.
+        cells = clustered.get("obs", return_type="anndata")
+        obs = clustered.get("obs").set_index("obs_id")
+    assert clustered._lumen_filename == graph_path and clustered._adata_store.isbacked
+    pd.testing.assert_series_equal(cells.obs["leiden_0.5"], expected.obs["leiden_0.5"])
+    pd.testing.assert_series_equal(
+        obs["leiden_0.5"].astype(str), expected.obs["leiden_0.5"].astype(str), check_names=False,
+    )
+    assert "leiden_0.5" not in source._adata_store.obs

@@ -167,6 +167,21 @@ def test_leiden_clusters_the_filtered_cells(dendritic):
     assert node.__flowdash_preview__().endswith("of 240 cells in column leiden_0.5")
 
 
+
+def test_leiden_on_every_cell_of_a_backed_file_reads_no_x(adata, tmp_path, no_x_reads):
+    pytest.importorskip("leidenalg")
+    path = tmp_path / "pbmc68k_reduced.h5ad"
+    adata.write_h5ad(path)
+    expected = LeidenNode(pipeline=table_pipeline(AnnDataSource(adata=adata.copy()), "obs", 100_000)).clustered()
+    source = AnnDataSource(adata=str(path), backed=True)
+    with no_x_reads():
+        node = LeidenNode(pipeline=table_pipeline(source, "obs", 100_000))
+        clustered = node.clustered()
+        assert node._error is None and len(clustered.data) == adata.n_obs
+    # The clustered source reads X from the same file, rather than from a copy it wrote.
+    assert clustered.source._lumen_filename == str(path) and clustered.source._adata_store.isbacked
+    assert (clustered.data["leiden_1.0"] == expected.data["leiden_1.0"]).all()
+
 def test_tracksplot_ranks_the_groups_it_is_given(dendritic):
     clustered = LeidenNode(pipeline=dendritic, resolution=0.5).clustered()
     node = TracksplotNode(pipeline=clustered, groupby="leiden_0.5", n_genes=2)
