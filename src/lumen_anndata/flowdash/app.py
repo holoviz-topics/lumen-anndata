@@ -4,8 +4,6 @@ from __future__ import annotations
 import os
 
 from collections.abc import Sequence
-from functools import partial
-from unittest import mock
 from pathlib import Path
 from typing import Any
 
@@ -172,7 +170,7 @@ def build_routes(
     """
     The routes of Lumen's FlowDash app over AnnData datasets, with
     lumen-anndata's nodes next to Lumen's and, given ``agent_model``, the
-    AnnData tools on Lumen's assistant.
+    AnnData tools on Lumen's assistant and Explore agent.
 
     Parameters
     ----------
@@ -190,26 +188,40 @@ def build_routes(
     **params
         Further parameters of Lumen's ``build_routes``.
     """
-    import lumen.agent
-
     from lumen.flowdash import app as lumen_app
-
-    from .agent import create_agent
 
     sources = anndata_sources(data)
     if seed and sources:
         ref, first = next(iter(lumen_app.source_refs(sources).items()))
         store = DashboardStore(str(Path(db_path) if db_path else Path.cwd() / "dashboards.db"))
         seed_starter(store, first, resolve_identity().user, ref)
-    # Lumen builds the app, so it serves what lumen serve --flowdash does; only
-    # its assistant is made with the AnnData tools and instructions added.
+    # Lumen builds the app, so it serves what lumen serve --flowdash does. As a component
+    # library, lumen_anndata.flowdash gives the assistant and the Explore agent its tools.
+    params["component_libraries"] = [COMPONENT_LIBRARY, *params.pop("component_libraries", [])]
+    if not _offers_agent_tools():
+        return _routes_with_patched_agent(lumen_app, sources, db_path, agent_model, title, params)
+    return lumen_app.build_routes(sources, db_path=db_path, agent_model=agent_model, title=title, **params)
+
+
+def _offers_agent_tools() -> bool:
+    """Whether panel-flowdash gives its agents a component library's ``__flowdash_agent_tools__``."""
+    import panel_flowdash.agent
+
+    return "AgentTools" in getattr(panel_flowdash.agent, "__all__", ())
+
+
+def _routes_with_patched_agent(lumen_app, sources, db_path, agent_model, title, params):
+    """Lumen's routes with the AnnData tools on its assistant, for a panel-flowdash without agent toolsets."""
+    from functools import partial
+    from unittest import mock
+
+    import lumen.agent
+
+    from .agent import create_agent
+
     lumen_agent = lumen.agent.create_agent
     with mock.patch.object(lumen.agent, "create_agent", partial(create_agent, base=lumen_agent)):
-        return lumen_app.build_routes(
-            sources, db_path=db_path, agent_model=agent_model, title=title,
-            component_libraries=[COMPONENT_LIBRARY, *params.pop("component_libraries", [])],
-            **params,
-        )
+        return lumen_app.build_routes(sources, db_path=db_path, agent_model=agent_model, title=title, **params)
 
 
 def serve(
