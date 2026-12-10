@@ -287,7 +287,6 @@ def test_the_lazy_anndata_of_a_map_does_not_share_uns(atlas, tmp_path):
     assert "added" not in adata.obs
 
 
-
 @pytest.fixture
 def graph_path(atlas, tmp_path):
     """An atlas whose neighbors graph is already computed."""
@@ -362,3 +361,38 @@ def test_the_leiden_analysis_on_a_backed_file_with_a_neighbors_graph_reads_no_x(
         obs["leiden_0.5"].astype(str), expected.obs["leiden_0.5"].astype(str), check_names=False,
     )
     assert "leiden_0.5" not in source._adata_store.obs
+
+
+def test_genes_of_a_clustered_backed_file_come_from_the_files_cache(graph_path, monkeypatch):
+    pytest.importorskip("leidenalg")
+    from lumen_anndata.operations import LeidenOperation
+
+    reads = []
+    read_columns = cache._read_columns
+    monkeypatch.setattr(cache, "_read_columns", lambda matrix, indices: reads.append(list(indices)) or read_columns(matrix, indices))
+    source = AnnDataSource(adata=graph_path, backed=True)
+    shared = source._adata_store
+    before = cache.gene_column(shared, 5)
+    assert reads == [[5]]
+
+    clustered = LeidenOperation.instance(resolution=0.5).apply_to_copy(shared)
+    some = clustered[clustered.obs["cell_type"] == "T"]
+    np.testing.assert_array_equal(cache.gene_column(clustered, 5), before)
+    np.testing.assert_array_equal(cache.gene_column(some, 5), before[(shared.obs["cell_type"] == "T").to_numpy()])
+    assert reads == [[5]]
+    # A gene read first through the clustered cells is cached for the file.
+    cache.gene_column(some, 7)
+    cache.gene_column(shared, 7)
+    assert reads == [[5], [7]]
+
+
+def test_leiden_on_a_closed_backed_file_clusters_a_copy(graph_path):
+    pytest.importorskip("leidenalg")
+    from lumen_anndata.operations import LeidenOperation
+
+    expected = _leiden_in_memory(graph_path)
+    adata = ad.read_h5ad(graph_path, backed="r")
+    adata.file.close()
+    clustered = LeidenOperation.instance(resolution=0.5).apply_to_copy(adata)
+    assert not clustered.isbacked
+    pd.testing.assert_series_equal(clustered.obs["leiden_0.5"], expected.obs["leiden_0.5"])

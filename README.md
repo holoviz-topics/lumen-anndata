@@ -71,9 +71,9 @@ first read of a gene has to scan the whole matrix on disk when it is stored row 
 most are. Gene columns are cached and shared by every session, and the genes of one figure are read
 in a single pass, so the cost is paid once per gene. Analyses that change the data, such as ranking
 marker genes, work on an in-memory copy of just the cells they are given; the file itself is never
-written. Leiden clustering reads no part of `X` when the file has a neighbour graph (`neighbors` in
-`uns` and its connectivities in `obsp`): it clusters the graph and keeps reading `X` from the file,
-and only without a graph does it copy the cells into memory. Pass an AnnData object instead of a
+written. Leiden clustering reads no part of `X` when the file has a neighbor graph (`neighbors` in
+`uns` and its connectivities in `obsp`): it clusters the graph and its genes are still read from the
+file through the shared cache, and only without a graph does it copy the cells into memory. Pass an AnnData object instead of a
 path and its own mode is kept.
 
 A file opened backed stays open, and locked by HDF5, for as long as it is served. To update it,

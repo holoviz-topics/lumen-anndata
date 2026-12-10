@@ -15,6 +15,7 @@ import scanpy as sc
 
 from holoviews.operation import Operation
 
+from . import cache
 from .source import writable_copy
 
 
@@ -106,7 +107,8 @@ class LeidenOperation(AnnDataOperation):
         """
         if adata.isbacked:
             connectivities = _connectivities_key(adata)
-            if connectivities is None:
+            # A closed file is reopened by anndata when the copy reads it, by its path.
+            if connectivities is None or not adata.file.is_open:
                 adata = writable_copy(adata)
             else:
                 return self._cluster_backed(adata, connectivities)
@@ -130,7 +132,8 @@ class LeidenOperation(AnnDataOperation):
         return key
 
     def _cluster_backed(self, adata: ad.AnnData, connectivities: str) -> ad.AnnData:
-        # Leiden reads only the graph; X stays on disk.
+        # Leiden reads only the graph; X stays on disk. _adata_ref, _oidx and _vidx are
+        # private anndata API (tested against anndata 0.13), as in cache.resolve.
         graph = ad.AnnData(
             obs=pd.DataFrame(index=adata.obs_names),
             obsp={connectivities: adata.obsp[connectivities]},
@@ -165,9 +168,7 @@ def _backed_like(root: ad.AnnData, obs: pd.DataFrame, uns: dict) -> ad.AnnData:
     A backed AnnData with ``obs`` and ``uns``, reading X and raw.X through the open
     file of the backed AnnData ``root``, and sharing its other in-memory elements.
     """
-    if not root.file.is_open:
-        root.file.open()
-    return ad.AnnData(
+    adata = ad.AnnData(
         obs=obs,
         var=root.var,
         uns=uns,
@@ -175,7 +176,12 @@ def _backed_like(root: ad.AnnData, obs: pd.DataFrame, uns: dict) -> ad.AnnData:
         varm=dict(root.varm),
         obsp=dict(root.obsp),
         varp=dict(root.varp),
+        # Backed layers list X under the key None.
         layers={key: layer for key, layer in root.layers.items() if key is not None},
         raw={} if root.raw is None else {"var": root.raw.var, "varm": dict(root.raw.varm)},
+        # The open h5py file rather than its path, so X is read from the same file even
+        # after the path was replaced.
         filename=root.file._file,
     )
+    cache.share_x(adata, root)
+    return adata

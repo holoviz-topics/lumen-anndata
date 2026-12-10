@@ -69,7 +69,7 @@ def cache_cleanup():
 
 @pytest.fixture
 def no_x_reads():
-    """A context manager failing any read of a backed X, or of a backed AnnData into memory."""
+    """A context manager failing any read of a backed sparse X, or of a backed AnnData into memory."""
     import anndata as ad
 
     from anndata._core.sparse_dataset import BaseCompressedSparseDataset
