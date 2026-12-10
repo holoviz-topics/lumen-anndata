@@ -49,13 +49,18 @@ def test_the_map_fits_its_container(page, view, width):
     wait_until(lambda: _inside(canvas.bounding_box(), host.bounding_box()), page)
 
 
-def test_wide_maps_show_their_controls(page, view):
-    _serve(page, view, 1000)
-    expect(page.get_by_text("Show Labels")).to_be_visible()
+@pytest.mark.parametrize("width", [1000, 480])
+def test_the_controls_open_over_the_map(page, view, width):
+    _, canvas = _serve(page, view, width)
+    wait_until(lambda: canvas.bounding_box()["height"] > HEIGHT / 2, page)
+    size = canvas.bounding_box()
+    controls = page.get_by_text("Show Labels")
+    expect(controls).to_be_hidden()
 
-
-def test_narrow_maps_hide_their_controls_until_asked(page, view):
-    _serve(page, view, 480)
-    expect(page.get_by_text("Show Labels")).to_be_hidden()
     page.get_by_label("Show or hide the controls").click()
-    expect(page.get_by_text("Show Labels")).to_be_visible()
+    expect(controls).to_be_visible()
+    # The drawer covers the plot rather than squeezing it.
+    assert canvas.bounding_box() == size
+
+    page.keyboard.press("Escape")
+    expect(controls).to_be_hidden()

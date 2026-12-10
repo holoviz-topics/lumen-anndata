@@ -227,10 +227,13 @@ class ManifoldMapNode(AnnDataNode):
         if not len(adata.obsm):
             raise ValueError("The cells have no embeddings in adata.obsm to show.")
         links = hv.link_selections.instance()
-        # The map fills its tile and sits flat on it: the tile already frames it.
+        # The map fills its tile and sits flat on it: the tile already frames it. Its
+        # controls open in a drawer over the plot, and the legend sits below the plot,
+        # where it can't cover cells in a narrow tile.
         view = ManifoldMap(
             adata=adata, ls=links, show_labels=self.show_labels, responsive=True,
-            sizing_mode="stretch_both", framed=False, collapsible=True,
+            sizing_mode="stretch_both", framed=False, controls="drawer",
+            legend_position="bottom", legend_ncols=2,
             width=MAP_MIN_SIZE, height=MAP_MIN_SIZE,
             plot_opts={"backend_opts": {
                 "plot.background_fill_alpha": 0, "plot.border_fill_alpha": 0,

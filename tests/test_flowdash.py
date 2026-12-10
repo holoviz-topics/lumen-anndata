@@ -10,6 +10,7 @@ pytest.importorskip("panel_flowdash")
 import holoviews as hv
 import scanpy as sc
 
+from bokeh.models import Legend
 from lumen.agent import _graph
 from lumen.flowdash import COMPONENTS as LUMEN_COMPONENTS, SOURCE_ID, TABLE_ID
 from lumen.flowdash.nodes import bind_source, filtered_pipeline, table_pipeline
@@ -149,6 +150,19 @@ def test_manifold_map_fills_its_tile_and_sits_flat_on_it(cells):
     figure = hv.render(view._plot_view())
     assert figure.background_fill_alpha == 0 and figure.border_fill_alpha == 0
     assert figure.min_width == figure.min_height == nodes_module.MAP_MIN_SIZE
+
+
+def test_manifold_map_opens_its_controls_over_the_plot(cells):
+    view = ManifoldMapNode(pipeline=cells)._object
+    assert view.controls == "drawer"
+    assert not view.drawer_open
+
+
+def test_manifold_map_legend_sits_below_the_cells(cells):
+    view = ManifoldMapNode(pipeline=cells, color_by="bulk_labels")._object
+    figure = hv.render(view._plot_view())
+    assert any(isinstance(item, Legend) for item in figure.below)
+    assert not any(isinstance(item, Legend) for item in figure.center)
 
 
 def test_manifold_map_reports_an_unknown_colour(cells):
