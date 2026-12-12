@@ -53,9 +53,12 @@ atlas = AnnDataSource(adata="atlas.h5ad", backed=False)   # always in memory
 Backed files open in a fraction of the time and keep the server's memory to the metadata, but the
 first read of a gene has to scan the whole matrix on disk when it is stored row by row (CSR), as
 most are. Gene columns are cached and shared by every session, and the genes of one figure are read
-in a single pass, so the cost is paid once per gene. Analyses that change the data, such as Leiden
-clustering or ranking marker genes, work on an in-memory copy of just the cells they are given;
-the file itself is never written. Pass an AnnData object instead of a path and its own mode is kept.
+in a single pass, so the cost is paid once per gene. Analyses that change the data, such as ranking
+marker genes, work on an in-memory copy of just the cells they are given; the file itself is never
+written. Leiden clustering reads no part of `X` when the file has a neighbor graph (`neighbors` in
+`uns` and its connectivities in `obsp`): it clusters the graph and its genes are still read from the
+file through the shared cache, and only without a graph does it copy the cells into memory. Pass an AnnData object instead of a
+path and its own mode is kept.
 
 A file opened backed stays open, and locked by HDF5, for as long as it is served. To update it,
 write the new data to another file and move it over the old path, rather than writing it in place:
