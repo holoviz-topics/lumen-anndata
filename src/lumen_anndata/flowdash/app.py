@@ -226,9 +226,6 @@ def _offers_agent_tools() -> bool:
 
 def _routes_with_patched_agent(lumen_app, sources, db_path, agent_model, title, params):
     """Lumen's routes with the AnnData tools on its assistant, for a panel-flowdash without agent toolsets."""
-    from functools import partial
-    from unittest import mock
-
     import lumen.agent
 
     from .agent import create_agent
