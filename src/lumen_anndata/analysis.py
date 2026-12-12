@@ -199,8 +199,7 @@ class LeidenComputation(AnnDataAnalysis):
             n_iterations=self.n_iterations,
             key_added=self.key_added.format(resolution=self.resolution),
         )
-        # The source's AnnData may be shared by every session; cluster a copy.
-        adata = leiden_operation(adata.copy())
+        adata = leiden_operation.apply_to_copy(adata)
 
         # Create new source with updated adata
         pipeline.source = source.create_sql_expr_source(

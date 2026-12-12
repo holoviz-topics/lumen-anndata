@@ -29,8 +29,9 @@ from panel_flowdash import register
 from panel_flowdash.dataflow_engine import failure_text
 from panel_flowdash.util import is_failure
 
+from ..cache import with_cached_genes
 from ..operations import LeidenOperation
-from ..source import AnnDataSource
+from ..source import AnnDataSource, writable_copy
 
 register_anndata_interface()
 
@@ -232,7 +233,7 @@ class ManifoldMapNode(AnnDataNode):
         # controls open in a drawer over the plot, and the legend sits below the plot,
         # where it can't cover cells in a narrow tile.
         view = ManifoldMap(
-            adata=adata, ls=links, show_labels=self.show_labels, responsive=True,
+            adata=with_cached_genes(adata), ls=links, show_labels=self.show_labels, responsive=True,
             sizing_mode="stretch_both", framed=False, controls="drawer",
             legend_position="bottom", legend_ncols=2,
             width=MAP_MIN_SIZE, height=MAP_MIN_SIZE,
@@ -385,7 +386,7 @@ class LeidenNode(AnnDataNode):
             resolution=self.resolution, n_iterations=self.n_iterations,
             random_state=self.random_state, key_added=self.key_added,
         )
-        adata = operation(adata.copy())
+        adata = operation.apply_to_copy(adata)
         source = self.pipeline.source
         # The clustered object goes into the new source as it is; listing the
         # operation as well would cluster again on every read. Tables derived
@@ -455,7 +456,7 @@ class TracksplotNode(AnnDataNode):
             raise ValueError(
                 f"No obs column {self.groupby!r}. Its columns are: {', '.join(adata.obs.columns)}."
             )
-        adata = adata.copy()
+        adata = writable_copy(adata)
         if not isinstance(adata.obs[self.groupby].dtype, pd.CategoricalDtype):
             adata.obs[self.groupby] = adata.obs[self.groupby].astype("category")
         # Genes are ranked and drawn on log expression: in X, else in raw (when

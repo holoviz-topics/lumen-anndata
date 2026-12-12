@@ -167,7 +167,7 @@ def test_new_data_for_an_opened_path_evicts_the_old_entries(atlas, atlas_path):
     static.gene_values(source._adata_store, "G0")
     assert len(cache.GENE_COLUMNS) == 1
 
-    AnnDataSource._open(atlas_path, atlas.copy(), False)
+    AnnDataSource._open((atlas_path, False), atlas.copy(), False)
     assert len(cache.GENE_COLUMNS) == 0
 
 
@@ -185,7 +185,7 @@ def test_closing_a_session_evicts_its_temp_files_entries(sessions, atlas, atlas_
     sessions.destroy("a")
 
     assert {key[0][0] for key in cache.GENE_COLUMNS._entries} == {atlas_path}
-    assert temp not in AnnDataSource._versions
+    assert (temp, False) not in AnnDataSource._versions
 
 
 def test_embedding_figures_are_drawn_once_for_every_session(atlas_path, monkeypatch):
@@ -245,9 +245,9 @@ def test_a_closed_file_is_not_opened_again_by_its_key(atlas_path):
     source = AnnDataSource(adata=atlas_path)
     adata = source._adata_store
     # A session closes the file while another thread holds the AnnData.
-    AnnDataSource._versions.pop(atlas_path)
+    AnnDataSource._versions.pop((atlas_path, False))
     assert AnnDataSource.file_key(adata) is None
-    assert atlas_path not in AnnDataSource._versions
+    assert (atlas_path, False) not in AnnDataSource._versions
 
 
 @pytest.fixture
