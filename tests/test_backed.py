@@ -5,6 +5,8 @@ import os
 import threading
 import time
 
+from collections import deque
+
 import anndata as ad
 import numpy as np
 import pandas as pd
@@ -16,8 +18,11 @@ from lumen_anndata.source import AnnDataSource, writable_copy
 
 
 @pytest.fixture(autouse=True)
-def fresh_cache(monkeypatch):
+def fresh_cache(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(AnnDataSource, "_opened", {})
+    monkeypatch.setattr(AnnDataSource, "_refs", {})
+    monkeypatch.setattr(AnnDataSource, "_released", deque())
     monkeypatch.setattr(AnnDataSource, "_versions", {})
     cache.clear()
     yield
@@ -120,19 +125,17 @@ def test_gene_columns_of_a_backed_matrix_match_the_matrix_in_memory(atlas, atlas
         np.testing.assert_array_equal(column, atlas.X[:, index].toarray().ravel())
 
 
-def test_the_genes_of_a_figure_are_read_in_one_pass_and_once(atlas, atlas_path, monkeypatch):
-    from lumen_anndata.flowdash import static
-
+def test_multiple_genes_are_read_in_one_pass_and_cached_for_views(atlas, atlas_path, monkeypatch):
     scans = []
     scan = cache._scan_csr_columns
     monkeypatch.setattr(cache, "_scan_csr_columns", lambda group, indices: scans.append(list(indices)) or scan(group, indices))
     source = AnnDataSource(adata=atlas_path, backed=True)
     adata = source._adata_store
 
-    static.values_figure(adata, "X_umap", ["G4", "G9", "ENSG2"])
+    cache.gene_columns(adata, [4, 9, 2])
     assert scans == [[2, 4, 9]]
     t_cells = source.get("obs", return_type="anndata", cell_type="T")
-    values = static.gene_values(t_cells, "G9")
+    values = cache.gene_column(t_cells, 9)
     assert scans == [[2, 4, 9]]
     np.testing.assert_array_equal(values, atlas[atlas.obs["cell_type"] == "T"].X[:, 9].toarray().ravel())
 

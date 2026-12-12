@@ -358,15 +358,13 @@ def test_anndata_sources_opens_an_h5ad_file_itself(adata, tmp_path, monkeypatch)
     monkeypatch.setattr(app_module, "load_adata", lambda data: loads.append(data) or load_adata(data))
     path = tmp_path / "atlas.h5ad"
     adata.write_h5ad(path)
-    session_files = {key: set(files) for key, files in AnnDataSource._session_temp_files.items()}
-    process_files = set(AnnDataSource._process_temp_files)
+    temp_files = {key for key, (_, is_temp) in AnnDataSource._opened.items() if is_temp}
 
     [source] = anndata_sources([path])
     assert source._lumen_filename == str(path)
     assert source._adata_store.isbacked
     assert not source.sticky_selection
-    assert {key: set(files) for key, files in AnnDataSource._session_temp_files.items()} == session_files
-    assert AnnDataSource._process_temp_files == process_files
+    assert {key for key, (_, is_temp) in AnnDataSource._opened.items() if is_temp} <= temp_files
     assert loads == []
 
     [example] = anndata_sources(["pbmc68k_reduced"])

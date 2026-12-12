@@ -2,7 +2,14 @@
 Tests for lumen_anndata.source.AnnDataSource
 """
 
+import gc
+import subprocess
+import sys
+import threading
+
+from collections import deque
 from pathlib import Path
+from types import SimpleNamespace
 
 import anndata as ad
 import numpy as np
@@ -12,6 +19,9 @@ import param
 import pytest
 import scanpy as sc
 import scipy.sparse as sp
+
+from bokeh.document import Document
+from panel.io.state import set_curdoc
 
 from lumen_anndata.operations import AnnDataOperation
 from lumen_anndata.source import AnnDataSource
@@ -550,166 +560,212 @@ def test_obs_sub():
     assert len(source.create_sql_expr_source({"obs_sub": "select n_genes from obs limit 5"}).get("obs_sub")) == 2
 
 
-class _SessionContext:
-    def __init__(self, id):
-        self.id = id
-
-
 @pytest.fixture
-def sessions(monkeypatch, tmp_path):
-    """Fake served sessions; destroy(session) runs its session-destroyed callbacks."""
-    import weakref
-
-    from bokeh.document import Document
-    from panel.io.state import set_curdoc, state
-
+def file_refs(tmp_path, monkeypatch):
+    """Isolate the class-wide file tracking and write temporary files under tmp_path."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(AnnDataSource, "_opened", {})
-    monkeypatch.setattr(AnnDataSource, "_session_temp_files", {})
-    monkeypatch.setattr(AnnDataSource, "_process_temp_files", set())
-    monkeypatch.setattr(state, "_on_session_destroyed", [])
-    docs = {}
-
-    class Sessions:
-        def open(self, id):
-            context = _SessionContext(id)
-            doc = Document()
-            # Stands in for the session context of a served document.
-            doc._session_context = weakref.ref(context)
-            docs[id] = (doc, context)
-            return set_curdoc(doc)
-
-        def destroy(self, id):
-            doc, context = docs.pop(id)
-            for callback in doc.callbacks.session_destroyed_callbacks:
-                callback(context)
-            for callback in state._on_session_destroyed:
-                callback(context)
-
-    return Sessions()
+    monkeypatch.setattr(AnnDataSource, "_refs", {})
+    monkeypatch.setattr(AnnDataSource, "_released", deque())
+    monkeypatch.setattr(AnnDataSource, "_versions", {})
 
 
-@pytest.fixture
-def h5ad_reads(monkeypatch):
+def _session_doc(session_id):
+    # A server sets the session context on the document; set_curdoc needs it to
+    # treat the document as a live session.
+    doc = Document()
+    context = SimpleNamespace(id=session_id, _document=doc)
+    doc._session_context = lambda: context
+    return doc
+
+
+def _end_session(doc):
+    """Run the callbacks a Bokeh server runs when a session is discarded."""
+    context = doc.session_context
+    for callback in list(doc.session_destroyed_callbacks):
+        callback(context)
+    for callback in list(pn.state._on_session_destroyed):
+        callback(context)
+
+
+def test_sources_register_no_session_callbacks(file_refs, fixed_sample_anndata, monkeypatch):
+    monkeypatch.setattr(pn.state, "_on_session_destroyed", [])
+    doc = _session_doc("a")
+
+    AnnDataSource(adata=fixed_sample_anndata)
+    with set_curdoc(doc):
+        AnnDataSource(adata=fixed_sample_anndata)
+
+    assert pn.state._on_session_destroyed == []
+    assert doc.session_destroyed_callbacks == set()
+
+
+def test_a_temporary_file_lives_as_long_as_a_source_uses_it(file_refs, fixed_sample_anndata):
+    with set_curdoc(_session_doc("a")):
+        first = AnnDataSource(adata=fixed_sample_anndata)
+    filename = first._lumen_filename
+    shared = AnnDataSource(adata=filename)
+
+    del first
+    gc.collect()
+    assert (filename, False) in AnnDataSource._opened
+    assert Path(filename).exists()
+    assert AnnDataSource(adata=filename)._adata_store is fixed_sample_anndata
+
+    del shared
+    gc.collect()
+    assert (filename, False) not in AnnDataSource._opened
+    assert not Path(filename).exists()
+
+
+def test_a_file_on_disk_stays_open_after_its_last_source(file_refs, fixed_sample_anndata, tmp_path, monkeypatch):
+    path = str(tmp_path / "data.h5ad")
+    fixed_sample_anndata.write_h5ad(path)
+    reads = []
+    read_h5ad = ad.read_h5ad
+    monkeypatch.setattr(ad, "read_h5ad", lambda *args, **kwargs: reads.append(args) or read_h5ad(*args, **kwargs))
+
+    doc = _session_doc("a")
+    with set_curdoc(doc):
+        source = AnnDataSource(adata=path)
+    first_store = source._adata_store
+    _end_session(doc)
+    del source
+    gc.collect()
+    assert (path, False) in AnnDataSource._opened
+    assert (path, False) not in AnnDataSource._refs
+    assert Path(path).exists()
+
+    with set_curdoc(_session_doc("b")):
+        source = AnnDataSource(adata=path)
+    assert source._adata_store is first_store
+    assert len(reads) == 1
+
+
+def test_sql_expr_sources_keep_the_file_of_their_parent(file_refs, fixed_sample_anndata, tmp_path):
+    filename = str(tmp_path / "data.h5ad")
+    fixed_sample_anndata.write_h5ad(filename)
+    source = AnnDataSource(adata=filename)
+    child = source.create_sql_expr_source({"obs_sub": "SELECT * FROM obs LIMIT 2"})
+
+    del source
+    gc.collect()
+    assert child._lumen_filename == filename
+    assert AnnDataSource._opened[(filename, False)][0] is child._adata_store
+    assert len(child.get("obs_sub")) == 2
+
+
+def test_a_release_during_a_locked_section_is_applied_when_it_ends(file_refs, fixed_sample_anndata):
+    source = AnnDataSource(adata=fixed_sample_anndata)
+    filename = source._lumen_filename
+
+    with AnnDataSource._lock:
+        del source
+        gc.collect()
+        assert (filename, False) in AnnDataSource._opened
+    AnnDataSource(adata=fixed_sample_anndata)
+
+    assert (filename, False) not in AnnDataSource._opened
+    assert not Path(filename).exists()
+
+
+def test_sources_opened_from_many_threads_share_one_entry(file_refs, fixed_sample_anndata, tmp_path):
+    filename = str(tmp_path / "data.h5ad")
+    fixed_sample_anndata.write_h5ad(filename)
+    sources = []
+
+    def open_source():
+        sources.append(AnnDataSource(adata=filename))
+
+    threads = [threading.Thread(target=open_source) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert AnnDataSource._refs[(filename, False)] == 8
+    assert len({id(source._adata_store) for source in sources}) == 1
+    sources.clear()
+    gc.collect()
+    assert (filename, False) not in AnnDataSource._refs
+
+
+def test_ending_a_session_keeps_a_file_opened_outside_it(file_refs, fixed_sample_anndata, tmp_path, monkeypatch):
+    path = str(tmp_path / "data.h5ad")
+    fixed_sample_anndata.write_h5ad(path)
     reads = []
     read_h5ad = ad.read_h5ad
 
-    def counting_read_h5ad(filename, *args, **kwargs):
-        reads.append(str(filename))
-        return read_h5ad(filename, *args, **kwargs)
+    def counting_read(*args, **kwargs):
+        reads.append(args)
+        return read_h5ad(*args, **kwargs)
 
-    monkeypatch.setattr("lumen_anndata.source.ad.read_h5ad", counting_read_h5ad)
-    return reads
+    monkeypatch.setattr(ad, "read_h5ad", counting_read)
+    server_source = AnnDataSource(adata=path)
+    doc = _session_doc("a")
+    with set_curdoc(doc):
+        session_source = AnnDataSource(adata=path)
+        child = session_source.create_sql_expr_source({"obs_sub": "SELECT * FROM obs LIMIT 2"})
 
-
-def test_closing_a_session_keeps_a_file_opened_from_disk(sessions, h5ad_reads, fixed_sample_anndata, tmp_path):
-    path = str(tmp_path / "atlas.h5ad")
-    fixed_sample_anndata.write_h5ad(path)
-    # Opened at startup, outside any session, like a served project's source.
-    source = AnnDataSource(adata=path)
-
-    with sessions.open("a"):
-        source.create_sql_expr_source({"obs": "SELECT * FROM obs"})
-    sessions.destroy("a")
+    _end_session(doc)
+    del session_source, child
+    gc.collect()
 
     assert (path, False) in AnnDataSource._opened
-    with sessions.open("b"):
-        derived = source.create_sql_expr_source({"obs": "SELECT * FROM obs"})
-    assert derived.execute("SELECT COUNT(*) AS n FROM obs")["n"].iloc[0] == 4
-    assert h5ad_reads == [path]
+    assert AnnDataSource(adata=path)._adata_store is server_source._adata_store
+    assert len(reads) == 1
 
 
-def test_a_source_opened_in_a_session_keeps_its_file_after_the_session_closes(sessions, h5ad_reads, fixed_sample_anndata, tmp_path):
-    path = str(tmp_path / "atlas.h5ad")
-    fixed_sample_anndata.write_h5ad(path)
-
-    with sessions.open("a"):
-        AnnDataSource(adata=path)
-    sessions.destroy("a")
-    with sessions.open("b"):
-        AnnDataSource(adata=path)
-
-    assert h5ad_reads == [path]
-
-
-def test_closing_a_session_removes_only_its_own_temp_files(sessions, fixed_sample_anndata, sample_anndata):
-    with sessions.open("a"):
-        source_a = AnnDataSource(adata=fixed_sample_anndata.copy())
-    with sessions.open("b"):
-        source_b = AnnDataSource(adata=sample_anndata)
-    temp_a, temp_b = source_a._lumen_filename, source_b._lumen_filename
-    assert AnnDataSource._opened[(temp_a, False)][1] and AnnDataSource._opened[(temp_b, False)][1]
-
-    sessions.destroy("a")
-
-    assert (temp_a, False) not in AnnDataSource._opened
-    assert not Path(temp_a).exists()
-    assert (temp_b, False) in AnnDataSource._opened
-    assert Path(temp_b).exists()
-
-    sessions.destroy("b")
-
-    assert (temp_b, False) not in AnnDataSource._opened
-    assert not Path(temp_b).exists()
-
-
-def test_a_temp_file_written_outside_a_session_outlives_closed_sessions(sessions, fixed_sample_anndata):
-    source = AnnDataSource(adata=fixed_sample_anndata)
-    temp = source._lumen_filename
-
-    with sessions.open("a"):
-        source.create_sql_expr_source({"obs": "SELECT * FROM obs"})
-    sessions.destroy("a")
-
-    assert (temp, False) in AnnDataSource._opened
-    assert Path(temp).exists()
-
-
-def test_an_uploaded_file_is_kept_when_its_session_closes(sessions, fixed_sample_anndata):
-    with sessions.open("a"):
-        source = AnnDataSource(adata=fixed_sample_anndata, uploaded_filename="upload.h5ad")
-    sessions.destroy("a")
-
-    assert (source._lumen_filename, False) in AnnDataSource._opened
-    assert Path(source._lumen_filename).exists()
-
-
-def test_a_derived_source_with_new_data_does_not_replace_an_opened_file(sessions, fixed_sample_anndata, tmp_path):
-    path = str(tmp_path / "atlas.h5ad")
+def test_a_derived_anndata_does_not_replace_a_shared_file(file_refs, fixed_sample_anndata, tmp_path):
+    path = str(tmp_path / "data.h5ad")
     fixed_sample_anndata.write_h5ad(path)
     source = AnnDataSource(adata=path)
+    subset = source._adata_store[:2].copy()
 
-    with sessions.open("a"):
-        derived = source.create_sql_expr_source(tables={}, adata=fixed_sample_anndata[:2].copy())
-    sessions.destroy("a")
+    child = source.create_sql_expr_source({"obs_sub": "SELECT * FROM obs"}, adata=subset)
 
-    assert derived._adata_store.n_obs == 2
-    with sessions.open("b"):
-        reopened = AnnDataSource(adata=path)
-    assert reopened._adata_store.n_obs == 4
+    assert child._adata_store is subset
+    assert len(child.get("obs")) == 2
+    assert AnnDataSource(adata=path)._adata_store.n_obs == fixed_sample_anndata.n_obs
 
 
-def test_a_session_registers_one_cleanup_for_all_its_temp_files(sessions, fixed_sample_anndata, sample_anndata):
-    with sessions.open("a"):
-        doc = pn.state.curdoc
-        first = AnnDataSource(adata=fixed_sample_anndata)
-        second = AnnDataSource(adata=sample_anndata)
-    temps = [first._lumen_filename, second._lumen_filename]
-    assert temps[0] != temps[1]
-    assert len(doc.callbacks.session_destroyed_callbacks) == 1
-
-    sessions.destroy("a")
-
-    for temp in temps:
-        assert (temp, False) not in AnnDataSource._opened
-        assert not Path(temp).exists()
-
-
-def test_temp_files_written_outside_a_session_are_deleted_at_exit(sessions, fixed_sample_anndata):
+def test_a_derived_anndata_replaces_its_own_temporary_file(file_refs, fixed_sample_anndata):
     source = AnnDataSource(adata=fixed_sample_anndata)
-    temp = source._lumen_filename
-    assert AnnDataSource._process_temp_files == {temp}
+    subset = fixed_sample_anndata[:2].copy()
 
-    AnnDataSource._cleanup_process_temp_files()
+    child = source.create_sql_expr_source({"obs_sub": "SELECT * FROM obs"}, adata=subset)
 
-    assert not Path(temp).exists()
+    assert child._lumen_filename != source._lumen_filename
+    assert AnnDataSource._opened[(child._lumen_filename, False)] == (subset, True)
+    assert AnnDataSource._opened[(source._lumen_filename, False)][0] is fixed_sample_anndata
+
+
+def test_an_upload_is_released_with_its_last_source(file_refs, fixed_sample_anndata):
+    doc = _session_doc("a")
+    with set_curdoc(doc):
+        source = AnnDataSource(adata=fixed_sample_anndata, uploaded_filename="upload.h5ad")
+    filename = source._lumen_filename
+    assert AnnDataSource._refs[(filename, False)] == 1
+
+    _end_session(doc)
+    assert (filename, False) in AnnDataSource._opened
+    assert Path(filename).exists()
+
+    del source
+    gc.collect()
+
+    assert (filename, False) not in AnnDataSource._opened
+    assert not Path(filename).exists()
+
+
+def test_a_temporary_file_still_in_use_is_deleted_at_exit(tmp_path):
+    script = """
+import anndata as ad, numpy as np
+from lumen_anndata.source import AnnDataSource
+source = AnnDataSource(adata=ad.AnnData(np.ones((2, 2), dtype=np.float32)))
+print(source._lumen_filename)
+"""
+    result = subprocess.run([sys.executable, "-c", script], cwd=tmp_path, capture_output=True, text=True, check=True)
+    filename = result.stdout.strip().splitlines()[-1]
+    assert filename.endswith(".h5ad")
+    assert not Path(filename).exists()

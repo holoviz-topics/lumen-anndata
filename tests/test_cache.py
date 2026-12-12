@@ -1,5 +1,9 @@
 """Results computed from opened AnnData files and shared across sessions."""
 
+import gc
+
+from collections import deque
+
 import anndata as ad
 import numpy as np
 import pandas as pd
@@ -11,12 +15,13 @@ from lumen_anndata.cache import LRUCache
 from lumen_anndata.operations import AnnDataOperation
 from lumen_anndata.source import AnnDataSource
 
-from .test_source import _SessionContext, sessions  # noqa: F401
-
 
 @pytest.fixture(autouse=True)
-def fresh_cache(monkeypatch):
+def fresh_cache(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(AnnDataSource, "_opened", {})
+    monkeypatch.setattr(AnnDataSource, "_refs", {})
+    monkeypatch.setattr(AnnDataSource, "_released", deque())
     monkeypatch.setattr(AnnDataSource, "_versions", {})
     cache.clear()
     yield
@@ -113,38 +118,32 @@ def test_operations_never_get_the_opened_anndata(atlas_path):
 
 
 def test_a_gene_is_read_once_for_every_session_and_view(atlas_path, column_reads):
-    from lumen_anndata.flowdash import static
-
     first = AnnDataSource(adata=atlas_path)
     second = first.create_sql_expr_source({"obs": "SELECT * FROM obs"})
-    full = static.gene_values(first.get("obs", return_type="anndata"), "G2")
-    again = static.gene_values(second.get("obs", return_type="anndata"), "ENSG2")
+    full = cache.gene_column(first.get("obs", return_type="anndata"), 2)
+    again = cache.gene_column(second.get("obs", return_type="anndata"), 2)
     assert column_reads == [2]
     np.testing.assert_array_equal(full, again)
 
     adata = first._adata_store
     view = adata[adata.obs["cell_type"] == "B", ["ENSG4", "ENSG2"]]
-    values = static.gene_values(view, "G2")
+    values = cache.gene_column(view, 1)
     assert column_reads == [2]
     np.testing.assert_array_equal(values, np.asarray(view.X[:, 1].todense()).ravel())
 
 
 def test_a_copy_is_not_cached(atlas_path, column_reads):
-    from lumen_anndata.flowdash import static
-
     source = AnnDataSource(adata=atlas_path)
     copy = source._adata_store.copy()
-    static.gene_values(copy, "G1")
-    static.gene_values(copy, "G1")
+    cache.gene_column(copy, 1)
+    cache.gene_column(copy, 1)
     assert column_reads == [1, 1]
 
 
 def test_reopening_a_file_gets_a_new_version(atlas, atlas_path, column_reads):
-    from lumen_anndata.flowdash import static
-
     source = AnnDataSource(adata=atlas_path)
     old_key = AnnDataSource.file_key(source._adata_store)
-    old = static.gene_values(source._adata_store, "G0")
+    old = cache.gene_column(source._adata_store, 0)
 
     # The file is replaced on disk and opened again, as a refreshed upload is.
     changed = atlas.copy()
@@ -155,34 +154,30 @@ def test_reopening_a_file_gets_a_new_version(atlas, atlas_path, column_reads):
 
     new_key = AnnDataSource.file_key(reopened._adata_store)
     assert new_key[0] == old_key[0] and new_key != old_key
-    np.testing.assert_array_equal(static.gene_values(reopened._adata_store, "G0"), old * 10)
+    np.testing.assert_array_equal(cache.gene_column(reopened._adata_store, 0), old * 10)
     assert column_reads == [0, 0]
     assert AnnDataSource.file_key(source._adata_store) is None
 
 
 def test_new_data_for_an_opened_path_evicts_the_old_entries(atlas, atlas_path):
-    from lumen_anndata.flowdash import static
-
     source = AnnDataSource(adata=atlas_path)
-    static.gene_values(source._adata_store, "G0")
+    cache.gene_column(source._adata_store, 0)
     assert len(cache.GENE_COLUMNS) == 1
 
     AnnDataSource._open((atlas_path, False), atlas.copy(), False)
     assert len(cache.GENE_COLUMNS) == 0
 
 
-def test_closing_a_session_evicts_its_temp_files_entries(sessions, atlas, atlas_path):  # noqa: F811
-    from lumen_anndata.flowdash import static
-
+def test_releasing_a_temp_file_evicts_its_cache_entries(atlas, atlas_path):
     on_disk = AnnDataSource(adata=atlas_path)
-    static.gene_values(on_disk._adata_store, "G0")
-    with sessions.open("a"):
-        uploaded = AnnDataSource(adata=atlas.copy())
+    cache.gene_column(on_disk._adata_store, 0)
+    uploaded = AnnDataSource(adata=atlas.copy())
     temp = uploaded._lumen_filename
-    static.gene_values(uploaded._adata_store, "G0")
+    cache.gene_column(uploaded._adata_store, 0)
     assert {key[0][0] for key in cache.GENE_COLUMNS._entries} == {atlas_path, temp}
 
-    sessions.destroy("a")
+    del uploaded
+    gc.collect()
 
     assert {key[0][0] for key in cache.GENE_COLUMNS._entries} == {atlas_path}
     assert (temp, False) not in AnnDataSource._versions
@@ -221,11 +216,9 @@ def test_embedding_figures_are_drawn_once_for_every_session(atlas_path, monkeypa
 
 
 def test_a_file_rewritten_on_disk_is_read_again(atlas, atlas_path, column_reads):
-    from lumen_anndata.flowdash import static
-
     source = AnnDataSource(adata=atlas_path)
     old_key = AnnDataSource.file_key(source._adata_store)
-    old = static.gene_values(source._adata_store, "G0")
+    old = cache.gene_column(source._adata_store, 0)
 
     changed = atlas.copy()
     changed.X = changed.X * 10
@@ -234,7 +227,7 @@ def test_a_file_rewritten_on_disk_is_read_again(atlas, atlas_path, column_reads)
 
     assert refreshed._adata_store is not source._adata_store
     assert AnnDataSource.file_key(refreshed._adata_store) != old_key
-    np.testing.assert_array_equal(static.gene_values(refreshed._adata_store, "G0"), old * 10)
+    np.testing.assert_array_equal(cache.gene_column(refreshed._adata_store, 0), old * 10)
     assert column_reads == [0, 0]
 
     again = AnnDataSource(adata=atlas_path)
@@ -244,7 +237,7 @@ def test_a_file_rewritten_on_disk_is_read_again(atlas, atlas_path, column_reads)
 def test_a_closed_file_is_not_opened_again_by_its_key(atlas_path):
     source = AnnDataSource(adata=atlas_path)
     adata = source._adata_store
-    # A session closes the file while another thread holds the AnnData.
+    # A source releases the file while another thread holds the AnnData.
     AnnDataSource._versions.pop((atlas_path, False))
     assert AnnDataSource.file_key(adata) is None
     assert (atlas_path, False) not in AnnDataSource._versions

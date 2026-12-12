@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import atexit
 import hashlib
 import itertools
 import os
 import tempfile
 import threading
+import weakref
 
+from collections import deque
 from copy import deepcopy
 from pathlib import Path
 from typing import (
@@ -18,7 +19,6 @@ from typing import (
 import anndata as ad
 import numpy as np
 import pandas as pd
-import panel as pn
 import param
 import pyarrow as pa
 
@@ -119,12 +119,15 @@ class AnnDataSource(DuckDBSource):
     # The AnnData opened from each file, by path and mode: {(path, backed): (adata, is_temporary)}.
     _opened: dict[OpenKey, tuple[AnnData, bool]] = {}
 
-    # Temporary files written while serving a session, by session id. Each is dropped from
-    # _opened and deleted when its session is destroyed; files opened from disk stay in _opened.
-    _session_temp_files: dict[str, set[str]] = {}
-    # Temporary files written outside a session, deleted when the process exits.
-    _process_temp_files: set[str] = set()
-    _session_lock = threading.Lock()
+    # Live sources per file and mode. A temporary file stays open, and on disk, until the
+    # last source using it is garbage collected, so a source cached across sessions keeps
+    # its file however it was first opened. A file opened from disk stays open after that,
+    # so a later session does not read it again.
+    # Finalizers can run during garbage collection inside a locked section, so
+    # they only queue a release; the queue is applied once the lock is free.
+    _refs: dict[OpenKey, int] = {}
+    _released: deque[OpenKey] = deque()
+    _lock = threading.Lock()
 
     # The version of each file in _opened, part of the key of results cached from it.
     _versions: dict[OpenKey, tuple] = {}
@@ -150,7 +153,7 @@ class AnnDataSource(DuckDBSource):
         self._registrations = registrations if connection and registrations else (threading.RLock(), {})
         self._lumen_filename = None
         self._backed = False
-        wrote_temp_file = self._prepare_adata(
+        self._prepare_adata(
             adata, params.get("backed", "auto"), params.get("backed_threshold", self.param.backed_threshold.default)
         )
 
@@ -174,8 +177,6 @@ class AnnDataSource(DuckDBSource):
         self.tables.update({
             table: f"SELECT * FROM {table}" for table in self._component_registry.keys()
         })
-        if wrote_temp_file and not self.uploaded_filename:
-            self._track_session_temp_file(self._lumen_filename)
 
     def _prepare_obs_var_tables(self, adata: AnnData | None = None) -> dict[str, pd.DataFrame]:
         """Prepare obs and var tables with ID columns for SQL registration.
@@ -226,11 +227,8 @@ class AnnDataSource(DuckDBSource):
             if table_name not in self.tables:
                 self.tables[table_name] = f"SELECT * FROM {table_name}"
 
-    def _prepare_adata(self, adata, backed: bool | str, threshold: int) -> bool:
-        """Prepare AnnData object from file path or AnnData instance.
-
-        Returns whether it wrote a new temporary file for an in-memory AnnData.
-        """
+    def _prepare_adata(self, adata, backed: bool | str, threshold: int):
+        """Prepare AnnData object from file path or AnnData instance."""
         if isinstance(adata, (str, Path)):
             adata_path = str(adata)
             adata_obj = None  # Will be loaded from file
@@ -244,19 +242,24 @@ class AnnDataSource(DuckDBSource):
         else:
             raise ValueError("Invalid 'adata' parameter: must be AnnData instance or path to .h5ad file.")
 
+        key: OpenKey = (adata_path, backed)
         # Used to access the *RAW* data saved on file; DO NOT use `get` method to retrieve the processed data!
+        # The file is read under the class-wide lock so concurrent sources never
+        # read it twice; this serialises reads of unrelated files too.
+        with self._lock:
+            if key in self._opened and not self._changed_on_disk(key):
+                self._adata_store = self._opened[key][0]
+            else:
+                if isinstance(adata_obj, AnnData):
+                    self._adata_store = adata_obj
+                else:
+                    self._adata_store = ad.read_h5ad(adata_path, backed="r" if backed else None)
+                self._open(key, self._adata_store, is_temp)
+            self._refs[key] = self._refs.get(key, 0) + 1
+            weakref.finalize(self, type(self)._release, key)
+        self._drain_releases()
         self._lumen_filename = adata_path
         self._backed = backed
-        key = (adata_path, backed)
-        if key in self._opened and not self._changed_on_disk(key):
-            self._adata_store = self._opened[key][0]
-            return False
-        if isinstance(adata_obj, AnnData):
-            self._adata_store = adata_obj
-        else:
-            self._adata_store = ad.read_h5ad(adata_path, backed="r" if backed else None)
-        self._open(key, self._adata_store, is_temp)
-        return is_temp
 
     @classmethod
     def _opens_backed(cls, path: str, backed: bool | str, threshold: int) -> bool:
@@ -345,41 +348,36 @@ class AnnDataSource(DuckDBSource):
         return filename
 
     @classmethod
-    def _track_session_temp_file(cls, filename: str) -> None:
-        """Delete *filename* when the session it was written in is destroyed.
-
-        Outside a served session (at startup, in a notebook or a test) there is no
-        session to tie it to, so it is kept for the lifetime of the process.
-        """
-        doc = pn.state.curdoc
-        session = doc.session_context if doc else None
-        with cls._session_lock:
-            if session is None:
-                if not cls._process_temp_files:
-                    atexit.register(cls._cleanup_process_temp_files)
-                cls._process_temp_files.add(filename)
-                return
-            files = cls._session_temp_files.get(session.id)
-            if files is None:
-                files = cls._session_temp_files[session.id] = set()
-                doc.on_session_destroyed(cls._cleanup_temp_files)
-            files.add(filename)
+    def _release(cls, key: OpenKey) -> None:
+        """Drop one source's hold on *key*; the last one closes and deletes a temporary file."""
+        cls._released.append(key)
+        cls._drain_releases()
 
     @classmethod
-    def _cleanup_temp_files(cls, session_context):
-        """Drop the temporary files written in the destroyed session from _opened and delete them."""
-        with cls._session_lock:
-            filenames = cls._session_temp_files.pop(session_context.id, set())
-        for filename in filenames:
-            cls._close(filename)
-            Path(filename).unlink(missing_ok=True)
+    def _drain_releases(cls) -> None:
+        while cls._released and cls._lock.acquire(blocking=False):
+            try:
+                cls._apply_releases()
+            finally:
+                cls._lock.release()
 
     @classmethod
-    def _cleanup_process_temp_files(cls):
-        with cls._session_lock:
-            filenames, cls._process_temp_files = cls._process_temp_files, set()
-        for filename in filenames:
-            Path(filename).unlink(missing_ok=True)
+    def _apply_releases(cls) -> None:
+        while cls._released:
+            key = cls._released.popleft()
+            count = cls._refs.get(key, 0) - 1
+            if count > 0:
+                cls._refs[key] = count
+                continue
+            cls._refs.pop(key, None)
+            entry = cls._opened.get(key)
+            if entry is None or not entry[1]:
+                # A file opened from disk stays open for the next source.
+                continue
+            del cls._opened[key]
+            cls._versions.pop(key, None)
+            cache.evict(key[0])
+            Path(key[0]).unlink(missing_ok=True)
 
     @staticmethod
     def _get_adata_slice_labels(
@@ -940,9 +938,12 @@ class AnnDataSource(DuckDBSource):
             source._register_tables(new_tables)
             # Only a temporary file the new source wrote for itself takes the new object; a
             # file opened from disk keeps its own data for every other source opening it.
-            filename = source._lumen_filename
-            if self._opened.get((filename, False), (None, False))[1]:
-                self._open((filename, False), adata, True)
+            key = (source._lumen_filename, False)
+            with self._lock:
+                entry = self._opened.get(key)
+                if entry is not None and entry[1]:
+                    self._open(key, adata, True)
+            self._drain_releases()
 
         # Refine selections based on what's actually present in the new tables
         obs_ids = self._obs_ids_selected
