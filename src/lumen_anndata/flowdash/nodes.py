@@ -81,7 +81,8 @@ def pipeline_adata(pipeline: Any) -> Any:
             f"{pipeline.table!r} has no obs_id column, so its rows cannot be matched to cells; "
             "read the obs table, or a query that keeps obs_id."
         )
-    return adata[adata.obs_names.isin(rows["obs_id"].astype(str))]
+    keep = adata.obs_names.isin(rows["obs_id"].astype(str))
+    return adata if keep.all() else adata[keep]
 
 
 def obs_pipeline(source: AnnDataSource, table: str, frame: pd.DataFrame | None, limit: int) -> Pipeline:
@@ -303,17 +304,20 @@ class ManifoldMapNode(AnnDataNode):
         label = view.get_reduction_label(view.reduction)
         dims = (view._dim_index(label, view.x_axis), view._dim_index(label, view.y_axis))
         size = (EXPORT_WIDTH, EXPORT_WIDTH * 0.66)
-        if view.color_by_dim == "obs":
-            palette = view.colormap if isinstance(view.colormap, (list, tuple)) else None
-            figure = static.category_figure(
-                adata, view.reduction, view.color_by, palette=palette, dims=dims, size=size,
-                dpi=EXPORT_DPI, theme="light",
-            )
-        else:
-            figure = static.values_figure(
+        palette = view.colormap if isinstance(view.colormap, (list, tuple)) else None
+
+        def render():
+            if view.color_by_dim == "obs":
+                return static.category_figure(
+                    adata, view.reduction, view.color_by, palette=palette, dims=dims, size=size,
+                    dpi=EXPORT_DPI, theme="light",
+                )
+            return static.values_figure(
                 adata, view.reduction, [view.color_by], dims=dims, size=size, dpi=EXPORT_DPI, theme="light",
             )
-        return Chart(png=static.png(figure), node=ctx.node)
+
+        params = ("manifold_map", view.reduction, view.color_by, view.color_by_dim, tuple(palette) if palette else None, dims, size)
+        return Chart(png=static.cached_png(adata, params, render), node=ctx.node)
 
 
 @register(
@@ -581,13 +585,25 @@ class EmbeddingFigureNode(AnnDataNode):
             adata, self.reduction, self.color_by, highlight=self.highlight, size=size, dpi=dpi, theme=theme,
         )
 
+    def _png(self, size: tuple[float, float], dpi: int, theme: str, scale: int = 1, tight: bool = False) -> bytes:
+        from . import static
+
+        params = (
+            self.reduction, tuple(self._gene_list()), self.color_by, tuple(self.highlight),
+            self.value_label, size, dpi, theme,
+        )
+        return static.cached_png(
+            self._adata_shown, params, lambda: self._figure(size, dpi, theme), dpi=dpi * scale, tight=tight,
+        )
+
     def _resolve(self):
         adata = self._adata()
         self._adata_shown = adata
         if adata is None:
             return None
-        figure = self._figure((EXPORT_WIDTH, EXPORT_WIDTH * 0.6), 110, "auto")
-        return pn.pane.Matplotlib(figure, dpi=110, format="png", tight=True, sizing_mode="scale_width")
+        # Saved at twice its resolution for high-DPI screens, as a Matplotlib pane does.
+        data = self._png((EXPORT_WIDTH, EXPORT_WIDTH * 0.6), 110, "auto", scale=2, tight=True)
+        return pn.pane.PNG(data, sizing_mode="scale_width")
 
     def _summary(self) -> str:
         genes = self._gene_list()
@@ -597,12 +613,9 @@ class EmbeddingFigureNode(AnnDataNode):
     def __export__(self, ctx):
         from panel_flowdash.export import Chart
 
-        from . import static
-
         if self._object is None:
             return None
-        figure = self._figure((EXPORT_WIDTH, EXPORT_WIDTH * 0.6), EXPORT_DPI, "light")
-        return Chart(png=static.png(figure), node=ctx.node)
+        return Chart(png=self._png((EXPORT_WIDTH, EXPORT_WIDTH * 0.6), EXPORT_DPI, "light"), node=ctx.node)
 
 
 COMPONENTS = {
