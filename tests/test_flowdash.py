@@ -10,6 +10,7 @@ pytest.importorskip("lumen.flowdash")
 pytest.importorskip("panel_flowdash")
 
 import scanpy as sc
+import scipy.sparse as sp
 
 from lumen.agent import _graph
 from lumen.flowdash import COMPONENTS as LUMEN_COMPONENTS, SOURCE_ID, TABLE_ID
@@ -165,6 +166,27 @@ def test_leiden_clusters_the_filtered_cells(dendritic):
     clustered = node.clustered()
     assert "leiden_0.5" in clustered.data.columns and len(clustered.data) == 240
     assert node.__flowdash_preview__().endswith("of 240 cells in column leiden_0.5")
+
+
+def test_leiden_on_every_cell_of_a_backed_file_reads_no_x(adata, tmp_path, no_x_reads):
+    pytest.importorskip("leidenalg")
+    path = tmp_path / "pbmc68k_reduced.h5ad"
+    # Stored as CSR, as no_x_reads guards only sparse reads of a backed X.
+    stored = adata.copy()
+    stored.X = sp.csr_matrix(stored.X)
+    raw = stored.raw.to_adata()
+    raw.X = sp.csr_matrix(raw.X)
+    stored.raw = raw
+    stored.write_h5ad(path)
+    expected = LeidenNode(pipeline=table_pipeline(AnnDataSource(adata=adata.copy()), "obs", 100_000)).clustered()
+    source = AnnDataSource(adata=str(path), backed=True)
+    with no_x_reads():
+        node = LeidenNode(pipeline=table_pipeline(source, "obs", 100_000))
+        clustered = node.clustered()
+        assert node._error is None and len(clustered.data) == adata.n_obs
+    # The clustered source reads X from the same file, rather than from a copy it wrote.
+    assert clustered.source._lumen_filename == str(path) and clustered.source._adata_store.isbacked
+    assert (clustered.data["leiden_1.0"] == expected.data["leiden_1.0"]).all()
 
 
 def test_tracksplot_ranks_the_groups_it_is_given(dendritic):

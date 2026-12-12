@@ -12,6 +12,7 @@ import copy
 import hashlib
 import sys
 import threading
+import weakref
 
 from collections import OrderedDict
 from collections.abc import Callable, Hashable
@@ -131,6 +132,39 @@ def resolve(adata: Any) -> tuple[tuple | None, Any, np.ndarray | None]:
     return key, root, positions
 
 
+# For each AnnData reading X from the file of an opened AnnData, by id (AnnData is not
+# hashable), that opened AnnData, so its gene reads use the file's cached genes.
+_X_ROOTS: dict[int, tuple[weakref.ref, weakref.ref]] = {}
+
+
+def share_x(adata: Any, root: Any) -> None:
+    """Record that ``adata`` reads X from the file of the opened AnnData ``root``, its cells matched by name."""
+    key = id(adata)
+    _X_ROOTS[key] = (weakref.ref(adata, lambda _: _X_ROOTS.pop(key, None)), weakref.ref(root))
+
+
+def resolve_x(adata: Any) -> tuple[tuple | None, Any, np.ndarray | None]:
+    """
+    Like :func:`resolve`, but also for an AnnData sharing the X of an opened one
+    through :func:`share_x`, or a view of it. Only for results of X alone.
+    """
+    from .source import AnnDataSource
+
+    resolved = resolve(adata)
+    if resolved[0] is not None:
+        return resolved
+    shared = getattr(adata, "_adata_ref", None) if adata.is_view else adata
+    refs = _X_ROOTS.get(id(shared))
+    root = None if refs is None or refs[0]() is not shared else refs[1]()
+    key = None if root is None else AnnDataSource.file_key(root)
+    if key is None or not root.obs_names.is_unique:
+        return None, adata, None
+    positions = root.obs_names.get_indexer(adata.obs_names)
+    if (positions < 0).any():
+        return None, adata, None
+    return key, root, None if np.array_equal(positions, np.arange(root.n_obs)) else positions
+
+
 def cells_key(positions: np.ndarray | None) -> Hashable:
     """A short key for the cells at ``positions`` of an opened AnnData, or all of them for None."""
     if positions is None:
@@ -153,7 +187,7 @@ def gene_columns(adata: Any, indices: list[int]) -> list[np.ndarray]:
     opened file and shared by every view of it. The ones not cached yet are
     read together, in a single pass over a backed matrix.
     """
-    key, root, positions = resolve(adata)
+    key, root, positions = resolve_x(adata)
     if key is None:
         return _read_columns(adata.X, list(indices))
     if root is not adata:

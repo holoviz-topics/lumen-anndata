@@ -373,7 +373,7 @@ class LeidenNode(AnnDataNode):
             resolution=self.resolution, n_iterations=self.n_iterations,
             random_state=self.random_state, key_added=self.key_added,
         )
-        adata = operation(writable_copy(adata))
+        adata = operation.apply_to_copy(adata)
         source = self.pipeline.source
         # The clustered object goes into the new source as it is; listing the
         # operation as well would cluster again on every read. Tables derived
