@@ -46,6 +46,10 @@ SELECTION_TABLE = "selected_cells"
 # A clustermap clusters every cell it is given; past this many it is too slow to be useful.
 CLUSTERMAP_MAX_CELLS = 20_000
 
+# A manifold map that fills its tile takes its width and height as the plot's
+# minimum size, so this lets narrow tiles shrink it below hv-anndata's 300 px.
+MAP_MIN_SIZE = 200
+
 # Width of an exported figure in inches, and its resolution.
 EXPORT_WIDTH = 7.5
 EXPORT_DPI = 200
@@ -223,7 +227,18 @@ class ManifoldMapNode(AnnDataNode):
         if not len(adata.obsm):
             raise ValueError("The cells have no embeddings in adata.obsm to show.")
         links = hv.link_selections.instance()
-        view = ManifoldMap(adata=adata, ls=links, show_labels=self.show_labels, responsive=True)
+        # The map fills its tile and sits flat on it: the tile already frames it. Its
+        # controls open in a drawer over the plot, and the legend sits below the plot,
+        # where it can't cover cells in a narrow tile.
+        view = ManifoldMap(
+            adata=adata, ls=links, show_labels=self.show_labels, responsive=True,
+            sizing_mode="stretch_both", framed=False, controls="drawer",
+            legend_position="bottom", legend_ncols=2,
+            width=MAP_MIN_SIZE, height=MAP_MIN_SIZE,
+            plot_opts={"backend_opts": {
+                "plot.background_fill_alpha": 0, "plot.border_fill_alpha": 0,
+            }},
+        )
         for name in ("reduction", "color_by"):
             value = getattr(self, name)
             option = _option(view.param[name].objects, value)
