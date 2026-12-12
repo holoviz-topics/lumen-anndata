@@ -2,9 +2,12 @@
 Tests for lumen_anndata.source.AnnDataSource
 """
 
+from pathlib import Path
+
 import anndata as ad
 import numpy as np
 import pandas as pd
+import panel as pn
 import param
 import pytest
 import scanpy as sc
@@ -526,3 +529,168 @@ def test_obs_sub():
     assert len(source.get("obs")) == 2
 
     assert len(source.create_sql_expr_source({"obs_sub": "select n_genes from obs limit 5"}).get("obs_sub")) == 2
+
+
+class _SessionContext:
+    def __init__(self, id):
+        self.id = id
+
+
+@pytest.fixture
+def sessions(monkeypatch, tmp_path):
+    """Fake served sessions; destroy(session) runs its session-destroyed callbacks."""
+    import weakref
+
+    from bokeh.document import Document
+    from panel.io.state import set_curdoc, state
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(AnnDataSource, "_opened", {})
+    monkeypatch.setattr(AnnDataSource, "_session_temp_files", {})
+    monkeypatch.setattr(AnnDataSource, "_process_temp_files", set())
+    monkeypatch.setattr(state, "_on_session_destroyed", [])
+    docs = {}
+
+    class Sessions:
+        def open(self, id):
+            context = _SessionContext(id)
+            doc = Document()
+            # Stands in for the session context of a served document.
+            doc._session_context = weakref.ref(context)
+            docs[id] = (doc, context)
+            return set_curdoc(doc)
+
+        def destroy(self, id):
+            doc, context = docs.pop(id)
+            for callback in doc.callbacks.session_destroyed_callbacks:
+                callback(context)
+            for callback in state._on_session_destroyed:
+                callback(context)
+
+    return Sessions()
+
+
+@pytest.fixture
+def h5ad_reads(monkeypatch):
+    reads = []
+    read_h5ad = ad.read_h5ad
+
+    def counting_read_h5ad(filename, *args, **kwargs):
+        reads.append(str(filename))
+        return read_h5ad(filename, *args, **kwargs)
+
+    monkeypatch.setattr("lumen_anndata.source.ad.read_h5ad", counting_read_h5ad)
+    return reads
+
+
+def test_closing_a_session_keeps_a_file_opened_from_disk(sessions, h5ad_reads, fixed_sample_anndata, tmp_path):
+    path = str(tmp_path / "atlas.h5ad")
+    fixed_sample_anndata.write_h5ad(path)
+    # Opened at startup, outside any session, like a served project's source.
+    source = AnnDataSource(adata=path)
+
+    with sessions.open("a"):
+        source.create_sql_expr_source({"obs": "SELECT * FROM obs"})
+    sessions.destroy("a")
+
+    assert path in AnnDataSource._opened
+    with sessions.open("b"):
+        derived = source.create_sql_expr_source({"obs": "SELECT * FROM obs"})
+    assert derived.execute("SELECT COUNT(*) AS n FROM obs")["n"].iloc[0] == 4
+    assert h5ad_reads == [path]
+
+
+def test_a_source_opened_in_a_session_keeps_its_file_after_the_session_closes(sessions, h5ad_reads, fixed_sample_anndata, tmp_path):
+    path = str(tmp_path / "atlas.h5ad")
+    fixed_sample_anndata.write_h5ad(path)
+
+    with sessions.open("a"):
+        AnnDataSource(adata=path)
+    sessions.destroy("a")
+    with sessions.open("b"):
+        AnnDataSource(adata=path)
+
+    assert h5ad_reads == [path]
+
+
+def test_closing_a_session_removes_only_its_own_temp_files(sessions, fixed_sample_anndata, sample_anndata):
+    with sessions.open("a"):
+        source_a = AnnDataSource(adata=fixed_sample_anndata.copy())
+    with sessions.open("b"):
+        source_b = AnnDataSource(adata=sample_anndata)
+    temp_a, temp_b = source_a._lumen_filename, source_b._lumen_filename
+    assert AnnDataSource._opened[temp_a][1] and AnnDataSource._opened[temp_b][1]
+
+    sessions.destroy("a")
+
+    assert temp_a not in AnnDataSource._opened
+    assert not Path(temp_a).exists()
+    assert temp_b in AnnDataSource._opened
+    assert Path(temp_b).exists()
+
+    sessions.destroy("b")
+
+    assert temp_b not in AnnDataSource._opened
+    assert not Path(temp_b).exists()
+
+
+def test_a_temp_file_written_outside_a_session_outlives_closed_sessions(sessions, fixed_sample_anndata):
+    source = AnnDataSource(adata=fixed_sample_anndata)
+    temp = source._lumen_filename
+
+    with sessions.open("a"):
+        source.create_sql_expr_source({"obs": "SELECT * FROM obs"})
+    sessions.destroy("a")
+
+    assert temp in AnnDataSource._opened
+    assert Path(temp).exists()
+
+
+def test_an_uploaded_file_is_kept_when_its_session_closes(sessions, fixed_sample_anndata):
+    with sessions.open("a"):
+        source = AnnDataSource(adata=fixed_sample_anndata, uploaded_filename="upload.h5ad")
+    sessions.destroy("a")
+
+    assert source._lumen_filename in AnnDataSource._opened
+    assert Path(source._lumen_filename).exists()
+
+
+def test_a_derived_source_with_new_data_does_not_replace_an_opened_file(sessions, fixed_sample_anndata, tmp_path):
+    path = str(tmp_path / "atlas.h5ad")
+    fixed_sample_anndata.write_h5ad(path)
+    source = AnnDataSource(adata=path)
+
+    with sessions.open("a"):
+        derived = source.create_sql_expr_source(tables={}, adata=fixed_sample_anndata[:2].copy())
+    sessions.destroy("a")
+
+    assert derived._adata_store.n_obs == 2
+    with sessions.open("b"):
+        reopened = AnnDataSource(adata=path)
+    assert reopened._adata_store.n_obs == 4
+
+
+def test_a_session_registers_one_cleanup_for_all_its_temp_files(sessions, fixed_sample_anndata, sample_anndata):
+    with sessions.open("a"):
+        doc = pn.state.curdoc
+        first = AnnDataSource(adata=fixed_sample_anndata)
+        second = AnnDataSource(adata=sample_anndata)
+    temps = [first._lumen_filename, second._lumen_filename]
+    assert temps[0] != temps[1]
+    assert len(doc.callbacks.session_destroyed_callbacks) == 1
+
+    sessions.destroy("a")
+
+    for temp in temps:
+        assert temp not in AnnDataSource._opened
+        assert not Path(temp).exists()
+
+
+def test_temp_files_written_outside_a_session_are_deleted_at_exit(sessions, fixed_sample_anndata):
+    source = AnnDataSource(adata=fixed_sample_anndata)
+    temp = source._lumen_filename
+    assert AnnDataSource._process_temp_files == {temp}
+
+    AnnDataSource._cleanup_process_temp_files()
+
+    assert not Path(temp).exists()

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import atexit
+import hashlib
 import tempfile
+import threading
 
 from copy import deepcopy
 from pathlib import Path
@@ -15,6 +18,7 @@ import numpy as np
 import pandas as pd
 import panel as pn
 import param
+import pyarrow as pa
 
 from anndata import AnnData
 from lumen.config import config
@@ -27,6 +31,9 @@ from sqlglot.expressions import Table
 
 ComponentInfo = dict[str, Union[Any, str, bool, None, pd.DataFrame, np.ndarray]]
 ComponentRegistry = dict[str, ComponentInfo]
+
+# Cell id tables registered on one connection, kept for the latest selections only.
+MAX_ID_TABLES = 16
 
 
 class AnnDataSource(DuckDBSource):
@@ -53,6 +60,12 @@ class AnnDataSource(DuckDBSource):
 
     filter_in_sql = param.Boolean(default=True, doc="Whether to apply filters in SQL or in-memory.")
 
+    sticky_selection = param.Boolean(default=True, doc="""
+        Whether a query of obs or var narrows every later query of the
+        source to the cells or genes it returned, as a chat conversation
+        narrows its data step by step. Turn it off where several views
+        share the source and must not narrow each other, as in FlowDash.""")
+
     operations = param.HookList(default=[], doc="""
         Operations to apply to the AnnData object
         ONLY when getting data with return_type='anndata'.""")
@@ -70,6 +83,13 @@ class AnnDataSource(DuckDBSource):
 
     _opened = {}  # Track files: {filename: (adata_object, is_temporary)}
 
+    # Temporary files written while serving a session, by session id. Each is dropped from
+    # _opened and deleted when its session is destroyed; files opened from disk stay in _opened.
+    _session_temp_files: dict[str, set[str]] = {}
+    # Temporary files written outside a session, deleted when the process exits.
+    _process_temp_files: set[str] = set()
+    _session_lock = threading.Lock()
+
     def __init__(self, **params: Any):
         """Initialize AnnDataSource from an AnnData object or file path."""
         connection = params.pop('_connection', None)
@@ -82,33 +102,37 @@ class AnnDataSource(DuckDBSource):
         self._materialized_tables = params.pop('_materialized_tables', [])
         self._obs_ids_selected = params.pop('_obs_ids_selected', None)
         self._var_ids_selected = params.pop('_var_ids_selected', None)
+        # The AnnData object each component on the connection was registered from, and the
+        # lock registering them, shared by the sources reusing the connection: each component
+        # is copied in once, and concurrent readers wait for that copy rather than each
+        # re-copying it, which deadlocks DuckDB.
+        registrations = params.pop('_registrations', None)
+        self._registrations = registrations if connection and registrations else (threading.RLock(), {})
         self._lumen_filename = None
-        self._prepare_adata(adata)
+        wrote_temp_file = self._prepare_adata(adata)
 
-        initial_mirrors = {}
-        if self._adata_store:
+        if self._adata_store and not self._component_registry:
             # Build registry only if not already provided (e.g., from create_sql_expr_source)
-            if not self._component_registry:
-                self._component_registry = self._build_component_registry_map()
+            self._component_registry = self._build_component_registry_map()
 
-            # Prepare obs and var tables using utility method
-            initial_mirrors = self._prepare_obs_var_tables()
-
-        params["mirrors"] = initial_mirrors
+        # obs and var are registered below, once per connection, rather than mirrored by
+        # every source deriving this one.
+        params["mirrors"] = {}
         if connection:
             params['_connection'] = connection
         super().__init__(**params)
         if self.tables is None:
             self.tables = {}
 
-        if self._adata_store and self.connection and initial_mirrors:
-            self._register_tables(initial_mirrors)
+        if self._adata_store and self.connection:
+            for table in ("obs", "var"):
+                self._ensure_table_materialized(table)
 
         self.tables.update({
             table: f"SELECT * FROM {table}" for table in self._component_registry.keys()
         })
-        if not self.uploaded_filename:
-            pn.state.on_session_destroyed(self._cleanup_temp_files)
+        if wrote_temp_file and not self.uploaded_filename:
+            self._track_session_temp_file(self._lumen_filename)
 
     def _prepare_obs_var_tables(self, adata: AnnData | None = None) -> dict[str, pd.DataFrame]:
         """Prepare obs and var tables with ID columns for SQL registration.
@@ -145,9 +169,12 @@ class AnnDataSource(DuckDBSource):
         tables : dict[str, pd.DataFrame]
             Dictionary mapping table names to DataFrames to register.
         """
+        lock, registered = self._registrations
         for table_name, df in tables.items():
             try:
-                self.connection.from_df(df).to_view(table_name, replace=True)
+                with lock:
+                    self.connection.from_df(df).to_view(table_name, replace=True)
+                    registered[table_name] = self._adata_store
             except Exception as e:
                 self.param.warning(f"Failed to register table '{table_name}' with DuckDB: {e}")
 
@@ -156,8 +183,11 @@ class AnnDataSource(DuckDBSource):
             if table_name not in self.tables:
                 self.tables[table_name] = f"SELECT * FROM {table_name}"
 
-    def _prepare_adata(self, adata):
-        """Prepare AnnData object from file path or AnnData instance."""
+    def _prepare_adata(self, adata) -> bool:
+        """Prepare AnnData object from file path or AnnData instance.
+
+        Returns whether it wrote a new temporary file for an in-memory AnnData.
+        """
         if isinstance(adata, (str, Path)):
             adata_path = str(adata)
             adata_obj = None  # Will be loaded from file
@@ -170,15 +200,16 @@ class AnnDataSource(DuckDBSource):
             raise ValueError("Invalid 'adata' parameter: must be AnnData instance or path to .h5ad file.")
 
         # Used to access the *RAW* data saved on file; DO NOT use `get` method to retrieve the processed data!
+        self._lumen_filename = adata_path
         if adata_path in self._opened:
             self._adata_store = self._opened[adata_path][0]
+            return False
+        if isinstance(adata_obj, AnnData):
+            self._adata_store = adata_obj
         else:
-            if isinstance(adata_obj, AnnData):
-                self._adata_store = adata_obj
-            else:
-                self._adata_store = ad.read_h5ad(adata_path)
-            self._opened[adata_path] = (self._adata_store, is_temp)
-        self._lumen_filename = adata_path
+            self._adata_store = ad.read_h5ad(adata_path)
+        self._opened[adata_path] = (self._adata_store, is_temp)
+        return is_temp
 
     def _create_temp_file(self, adata: AnnData) -> str:
         """Create a temporary file for AnnData if no filename is set."""
@@ -208,16 +239,41 @@ class AnnDataSource(DuckDBSource):
         return filename
 
     @classmethod
+    def _track_session_temp_file(cls, filename: str) -> None:
+        """Delete *filename* when the session it was written in is destroyed.
+
+        Outside a served session (at startup, in a notebook or a test) there is no
+        session to tie it to, so it is kept for the lifetime of the process.
+        """
+        doc = pn.state.curdoc
+        session = doc.session_context if doc else None
+        with cls._session_lock:
+            if session is None:
+                if not cls._process_temp_files:
+                    atexit.register(cls._cleanup_process_temp_files)
+                cls._process_temp_files.add(filename)
+                return
+            files = cls._session_temp_files.get(session.id)
+            if files is None:
+                files = cls._session_temp_files[session.id] = set()
+                doc.on_session_destroyed(cls._cleanup_temp_files)
+            files.add(filename)
+
+    @classmethod
     def _cleanup_temp_files(cls, session_context):
-        """Clean up all temporary files when session is destroyed."""
-        # Create a list of items to avoid modifying dictionary during iteration
-        items_to_process = list(cls._opened.items())
-        for filename, (_, is_temp) in items_to_process:
-            if not is_temp:
-                cls._opened.pop(filename, None)
-                continue
-            Path(filename).unlink(missing_ok=True)
+        """Drop the temporary files written in the destroyed session from _opened and delete them."""
+        with cls._session_lock:
+            filenames = cls._session_temp_files.pop(session_context.id, set())
+        for filename in filenames:
             cls._opened.pop(filename, None)
+            Path(filename).unlink(missing_ok=True)
+
+    @classmethod
+    def _cleanup_process_temp_files(cls):
+        with cls._session_lock:
+            filenames, cls._process_temp_files = cls._process_temp_files, set()
+        for filename in filenames:
+            Path(filename).unlink(missing_ok=True)
 
     @staticmethod
     def _get_adata_slice_labels(
@@ -337,8 +393,23 @@ class AnnDataSource(DuckDBSource):
             if table_name not in self.get_tables():
                 raise ValueError(f"Table '{table_name}' is not a known AnnData component or predefined table.")
             return
+        lock, registered = self._registrations
+        with lock:
+            self._materialize_component(table_name, registered)
 
-        df = self._convert_component_to_sql_df(table_name)
+    def _materialize_component(self, table_name: str, registered: dict[str, Any]):
+        if registered.get(table_name) is self._adata_store:
+            # A source sharing the connection already registered it.
+            if table_name not in self._materialized_tables:
+                self._materialized_tables.append(table_name)
+            if table_name not in self.tables:
+                self.tables[table_name] = f"SELECT * FROM {table_name}"
+            return
+        if table_name in ("obs", "var"):
+            df = getattr(self._adata_store, table_name).copy()
+            df[f"{table_name}_id"] = df.index.astype(str).values
+        else:
+            df = self._convert_component_to_sql_df(table_name)
         if df is not None:
             try:
                 self._register_tables({table_name: df})
@@ -353,6 +424,30 @@ class AnnDataSource(DuckDBSource):
         else:
             # Let subsequent SQL query fail if the table is truly needed and couldn't be made.
             self.param.warning(f"Component '{table_name}' conversion to DataFrame failed; cannot materialize for SQL.")
+
+    def ids_table(self, ids: list[str], dim: Literal["obs", "var"] = "obs") -> str:
+        """
+        The name of a table on the connection whose ``<dim>_id`` column
+        holds ``ids``, for a query to select those cells or genes without
+        spelling them out. Each set of ids is registered once, as an Arrow
+        table DuckDB reads in place, and shared by every source reusing the
+        connection; only the latest MAX_ID_TABLES stay registered.
+        """
+        key = hashlib.sha1("\0".join(ids).encode()).hexdigest()[:16]
+        name = f"_{dim}_ids_{key}"
+        lock, registered = self._registrations
+        with lock:
+            if name in registered:
+                registered[name] = registered.pop(name)
+                return name
+            table = pa.table({f"{dim}_id": pa.array(ids, type=pa.string())})
+            self.connection.from_arrow(table).to_view(name, replace=True)
+            registered[name] = table
+            stale = [t for t in registered if t.startswith(("_obs_ids_", "_var_ids_"))][:-MAX_ID_TABLES]
+            for old in stale:
+                del registered[old]
+                self.connection.execute(f'DROP VIEW IF EXISTS "{old}"')
+        return name
 
     def _has_column_in_sql_table(self, table_name: str, column_name: str) -> bool:
         """Check if a materialized SQL table has a specific column."""
@@ -627,6 +722,8 @@ class AnnDataSource(DuckDBSource):
             return self._get_as_anndata(query, table)
 
         df_result = self._get_as_dataframe(table, query, sql_transforms)
+        if not self.sticky_selection:
+            return df_result
         if table == "obs" and "obs_id" in df_result.columns:
             self._obs_ids_selected = df_result["obs_id"].unique()
         elif table == "var" and "var_id" in df_result.columns:
@@ -691,6 +788,11 @@ class AnnDataSource(DuckDBSource):
         # Reuse connection unless it has changed OR we have a new AnnData object
         if 'uri' not in kwargs and 'initializers' not in kwargs and adata is None:
             params['_connection'] = self._connection
+            params['_registrations'] = self._registrations
+        if adata is None:
+            # The file this source opened, so the new one reuses its AnnData object rather
+            # than writing an in-memory one to another temporary file.
+            params['adata'] = self._lumen_filename
 
         sql_expr_tables = {
             table: sql_expr for table, sql_expr in tables.items()
@@ -716,8 +818,11 @@ class AnnDataSource(DuckDBSource):
             # Re-register obs and var tables with the new AnnData's data using utility method
             new_tables = source._prepare_obs_var_tables(adata)
             source._register_tables(new_tables)
-            is_temp = self._opened[source._lumen_filename][1]
-            self._opened[source._lumen_filename] = (adata, is_temp)
+            # Only a temporary file the new source wrote for itself takes the new object; a
+            # file opened from disk keeps its own data for every other source opening it.
+            filename = source._lumen_filename
+            if self._opened.get(filename, (None, False))[1]:
+                self._opened[filename] = (adata, True)
 
         # Refine selections based on what's actually present in the new tables
         obs_ids = self._obs_ids_selected
