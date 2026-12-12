@@ -221,6 +221,7 @@ def test_get_adata_slice_labels(fixed_sample_anndata):
     source = AnnDataSource(adata=fixed_sample_anndata)
     original_index = pd.Index(["a", "b", "c", "d"])
     assert source._get_adata_slice_labels(original_index, None) == slice(None)
+    assert source._get_adata_slice_labels(original_index, ["d", "c", "b", "a"]) == slice(None)
     assert source._get_adata_slice_labels(original_index, ["b", "d", "e"]) == ["b", "d"]
     assert source._get_adata_slice_labels(original_index, pd.Series(["c", "a", "c"])) == ["a", "c"]
     assert source._get_adata_slice_labels(original_index, np.array([1, 2], dtype=object)) == []
@@ -546,6 +547,7 @@ def file_refs(tmp_path, monkeypatch):
     monkeypatch.setattr(AnnDataSource, "_opened", {})
     monkeypatch.setattr(AnnDataSource, "_refs", {})
     monkeypatch.setattr(AnnDataSource, "_released", deque())
+    monkeypatch.setattr(AnnDataSource, "_versions", {})
 
 
 def _session_doc(session_id):
