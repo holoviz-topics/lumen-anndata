@@ -14,6 +14,14 @@ from .nodes import (
 
 __flowdash_components__ = COMPONENTS
 
+
+def __flowdash_agent_tools__():
+    """The AnnData agent tools, imported only once an app builds its agents."""
+    from .agent import agent_tools
+
+    return agent_tools()
+
+
 __all__ = [
     "CLUSTERMAP_ID",
     "COMPONENTS",

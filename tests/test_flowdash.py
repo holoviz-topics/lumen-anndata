@@ -268,3 +268,27 @@ def test_a_sensitive_anndata_component_holds_back_the_tool_placing_it(adata, tmp
     tools = ("add_manifold_map", "add_leiden", "add_tracksplot", "add_clustermap", "add_selection_sql")
     for policy in (session.approval_policy(), *(runner.approval_policy for runner in session.runners)):
         assert {tool for tool in tools if policy.requires_approval(tool, {})} == held
+
+
+async def test_both_agents_get_the_anndata_tools_without_a_factory_of_their_own(adata, tmp_path):
+    from lumen_anndata.flowdash.app import _offers_agent_tools, build_routes
+
+    if not _offers_agent_tools():
+        pytest.skip("panel-flowdash without agent toolsets")
+
+    app = build_routes([adata.copy()], db_path=tmp_path / "dash.db", agent_model="test", seed=False)["/"]()
+    session = app.agent_session
+    assert session.explore_runner is not None
+    for runner in session.runners:
+        (toolset,) = session.extensions.for_run(runner._surface, runner.agent)
+        names = {name for child in toolset.toolsets for name in getattr(child, "tools", {})}
+        assert {"describe_cells", "add_manifold_map", "add_selection_sql"} <= names
+
+
+def test_a_node_of_other_data_is_refused_with_how_to_get_cells(ctx, monkeypatch):
+    def not_cells(_pipeline):
+        raise ValueError("Expected a pipeline over an AnnData source; 'cells' comes from a DuckDBSource.")
+
+    monkeypatch.setattr("lumen_anndata.flowdash.agent.pipeline_adata", not_cells)
+    with pytest.raises(ModelRetry, match=r"DuckDBSource\. .*SELECT \* FROM obs"):
+        add_manifold_map(ctx, "cells", "map")
