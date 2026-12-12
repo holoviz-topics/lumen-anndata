@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -60,23 +61,31 @@ def _symbol(name: Any) -> str:
 
 
 def gene_values(adata: Any, gene: str) -> np.ndarray:
-    """The expression of ``gene``, a var name or a symbol, in every cell."""
-    from scipy.sparse import issparse
+    """
+    The expression of ``gene``, a var name or a symbol, in every cell. A gene
+    of an opened file is read once and shared by every session and view of it.
+    """
+    return genes_values(adata, [gene])[0]
 
+
+def genes_values(adata: Any, genes: list[str]) -> list[np.ndarray]:
+    """The expression of each of ``genes`` in every cell, read together, as :func:`gene_values`."""
+    from ..cache import gene_columns
+
+    return gene_columns(adata, [_gene_index(adata, gene) for gene in genes])
+
+
+def _gene_index(adata: Any, gene: str) -> int:
     if gene in adata.var_names:
-        index = adata.var_names.get_loc(gene)
-    else:
-        from .nodes import _symbol_column
+        return adata.var_names.get_loc(gene)
+    from .nodes import _symbol_column
 
-        column = _symbol_column(adata)
-        symbols = adata.var[column].map(_symbol) if column else pd.Series([], dtype=str)
-        matches = np.flatnonzero(np.asarray(symbols == gene))
-        if not len(matches):
-            raise ValueError(f"No gene {gene!r} in the cells' var names or symbols.")
-        index = int(matches[0])
-    values = adata.X[:, index]
-    values = values.toarray() if issparse(values) else np.asarray(values)
-    return values.ravel().astype(float)
+    column = _symbol_column(adata)
+    symbols = adata.var[column].map(_symbol) if column else pd.Series([], dtype=str)
+    matches = np.flatnonzero(np.asarray(symbols == gene))
+    if not len(matches):
+        raise ValueError(f"No gene {gene!r} in the cells' var names or symbols.")
+    return int(matches[0])
 
 
 def _frame(x: np.ndarray, y: np.ndarray, **columns: Any) -> pd.DataFrame:
@@ -233,8 +242,10 @@ def values_figure(
         raise ValueError("No genes to show.")
     style = Theme.named(theme)
     x, y = coordinates(adata, reduction, dims)
+    genes = [n for n in names if n not in adata.obs.columns]
+    expression = dict(zip(genes, genes_values(adata, genes)))
     values = [
-        np.asarray(adata.obs[n], dtype=float) if n in adata.obs.columns else gene_values(adata, n)
+        np.asarray(adata.obs[n], dtype=float) if n in adata.obs.columns else expression[n]
         for n in names
     ]
     vmax = max(float(np.nanpercentile(v[v > 0], 99)) if (v > 0).any() else 1.0 for v in values)
@@ -265,7 +276,29 @@ def values_figure(
     return figure
 
 
-def png(figure: Any, dpi: int | None = None) -> bytes:
+def png(figure: Any, dpi: int | None = None, tight: bool = False) -> bytes:
     buffer = io.BytesIO()
-    figure.savefig(buffer, format="png", dpi=dpi or figure.dpi, facecolor=figure.get_facecolor())
+    figure.savefig(
+        buffer, format="png", dpi=dpi or figure.dpi, facecolor=figure.get_facecolor(),
+        bbox_inches="tight" if tight else None,
+    )
     return buffer.getvalue()
+
+
+def cached_png(
+    adata: Any, params: tuple, render: Callable[[], Any], dpi: int | None = None, tight: bool = False,
+) -> bytes:
+    """
+    The PNG of the figure ``render`` draws of ``adata``, drawn once per opened
+    file, cells and ``params`` (everything else the figure depends on) and
+    shared by every session.
+    """
+    from ..cache import FIGURES, cells_key, resolve
+
+    def draw():
+        return png(render(), dpi=dpi, tight=tight)
+
+    key, _, positions = resolve(adata)
+    if key is None:
+        return draw()
+    return FIGURES.get_or_compute((key, "figure", cells_key(positions), params, dpi, tight), draw)

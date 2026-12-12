@@ -15,7 +15,7 @@ from param.parameterized import bothmethod
 
 from lumen_anndata.operations import LeidenOperation
 
-from .source import AnnDataSource
+from .source import AnnDataSource, writable_copy
 from .views import (
     ClustermapPanel, ManifoldMapPanel, RankGenesGroupsTracksplotPanel,
 )
@@ -199,7 +199,8 @@ class LeidenComputation(AnnDataAnalysis):
             n_iterations=self.n_iterations,
             key_added=self.key_added.format(resolution=self.resolution),
         )
-        adata = leiden_operation(adata)
+        # The source's AnnData may be shared by every session; cluster a copy.
+        adata = leiden_operation(writable_copy(adata))
 
         # Create new source with updated adata
         pipeline.source = source.create_sql_expr_source(

@@ -1,5 +1,7 @@
 """lumen-anndata's FlowDash nodes, agent tools and starter dashboard."""
 
+import hashlib
+
 from types import SimpleNamespace
 
 import pytest
@@ -20,13 +22,13 @@ from pydantic_ai import ModelRetry
 from lumen_anndata.flowdash import (
     CLUSTERMAP_ID, COMPONENTS, LEIDEN_ID, MANIFOLD_MAP_ID, TRACKSPLOT_ID,
     ClustermapNode, LeidenNode, ManifoldMapNode, TracksplotNode,
-    nodes as nodes_module, pipeline_adata,
+    app as app_module, nodes as nodes_module, pipeline_adata,
 )
 from lumen_anndata.flowdash.agent import (
     add_clustermap, add_leiden, add_manifold_map, add_selection_sql,
     add_tracksplot, describe_cells,
 )
-from lumen_anndata.flowdash.app import starter_dashboard
+from lumen_anndata.flowdash.app import anndata_sources, starter_dashboard
 from lumen_anndata.source import AnnDataSource
 
 
@@ -35,9 +37,19 @@ def adata():
     return sc.datasets.pbmc68k_reduced()
 
 
-@pytest.fixture
-def source(adata):
-    return AnnDataSource(adata=adata.copy(), sticky_selection=False)
+@pytest.fixture(params=["in_memory", "backed"])
+def source(request, adata, tmp_path):
+    """The cells in memory, or opened backed from a file that nothing may write to."""
+    if request.param == "in_memory":
+        yield AnnDataSource(adata=adata.copy(), sticky_selection=False)
+        return
+    path = tmp_path / "pbmc68k_reduced.h5ad"
+    adata.write_h5ad(path)
+    written = hashlib.sha256(path.read_bytes()).hexdigest()
+    source = AnnDataSource(adata=str(path), backed=True, sticky_selection=False)
+    assert source._adata_store.isbacked
+    yield source
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == written
 
 
 @pytest.fixture
@@ -268,3 +280,26 @@ def test_a_sensitive_anndata_component_holds_back_the_tool_placing_it(adata, tmp
     tools = ("add_manifold_map", "add_leiden", "add_tracksplot", "add_clustermap", "add_selection_sql")
     for policy in (session.approval_policy(), *(runner.approval_policy for runner in session.runners)):
         assert {tool for tool in tools if policy.requires_approval(tool, {})} == held
+
+
+def test_anndata_sources_opens_an_h5ad_file_itself(adata, tmp_path, monkeypatch):
+    monkeypatch.setattr(AnnDataSource.param.backed_threshold, "default", 0)
+    loads = []
+    load_adata = app_module.load_adata
+    monkeypatch.setattr(app_module, "load_adata", lambda data: loads.append(data) or load_adata(data))
+    path = tmp_path / "atlas.h5ad"
+    adata.write_h5ad(path)
+    session_files = {key: set(files) for key, files in AnnDataSource._session_temp_files.items()}
+    process_files = set(AnnDataSource._process_temp_files)
+
+    [source] = anndata_sources([path])
+    assert source._lumen_filename == str(path)
+    assert source._adata_store.isbacked
+    assert not source.sticky_selection
+    assert {key: set(files) for key, files in AnnDataSource._session_temp_files.items()} == session_files
+    assert AnnDataSource._process_temp_files == process_files
+    assert loads == []
+
+    [example] = anndata_sources(["pbmc68k_reduced"])
+    assert loads == ["pbmc68k_reduced"]
+    assert not example._adata_store.isbacked

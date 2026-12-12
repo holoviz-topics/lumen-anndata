@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import atexit
 import hashlib
+import itertools
+import os
 import tempfile
 import threading
 
@@ -29,11 +31,25 @@ from lumen.util import resolve_module_reference
 from sqlglot import parse_one
 from sqlglot.expressions import Table
 
+from . import cache
+
 ComponentInfo = dict[str, Union[Any, str, bool, None, pd.DataFrame, np.ndarray]]
 ComponentRegistry = dict[str, ComponentInfo]
 
+# A file opened by an AnnDataSource: its path and whether it is opened backed.
+OpenKey = tuple[str, bool]
+
 # Cell id tables registered on one connection, kept for the latest selections only.
 MAX_ID_TABLES = 16
+
+
+def writable_copy(adata: AnnData) -> AnnData:
+    """
+    An in-memory copy of ``adata`` that is safe to change. A backed AnnData,
+    or a view of one, is read into memory with only the cells and genes it
+    holds; the file is never written.
+    """
+    return adata.to_memory(copy=True) if adata.isbacked else adata.copy()
 
 
 class AnnDataSource(DuckDBSource):
@@ -45,8 +61,10 @@ class AnnDataSource(DuckDBSource):
       tables only when directly queried for a pandas DataFrame.
     - ID-based filtering (`_obs_ids_selected`, `_var_ids_selected`) tracks selections.
     - Selections are updated *only* by direct queries on `obs` or `var` tables.
-    - `return_type='anndata'` efficiently returns filtered AnnData objects (copies)
+    - `return_type='anndata'` efficiently returns filtered AnnData objects (views)
       by applying current selections and query filters directly to the AnnData object.
+      When nothing narrows the cells or genes it returns the opened AnnData itself,
+      which every session shares: copy it before changing it.
     """
 
     adata = param.ClassSelector(
@@ -70,6 +88,23 @@ class AnnDataSource(DuckDBSource):
         Operations to apply to the AnnData object
         ONLY when getting data with return_type='anndata'.""")
 
+    backed = param.Selector(default="auto", objects=["auto", True, False], doc="""
+        Whether to open an .h5ad file backed, reading its expression matrix X
+        from disk only when a gene or a subset of cells is needed, instead of
+        loading it into memory. Everything except X (and raw.X) is still read
+        into memory, including layers and obsp, so backed mode saves the most
+        when X is the bulk of the file. Backed files start much faster and use
+        far less memory, but the first read of each gene scans the matrix on
+        disk; gene columns are cached across sessions afterwards. A file opened
+        backed stays open and locked while it is served: replace it by writing
+        a new file and moving it over the old path with ``os.replace``, never
+        by writing it in place. 'auto' opens a file backed when it is at least
+        ``backed_threshold`` bytes on disk. Ignored when ``adata`` is an
+        AnnData object, whose own mode is kept.""")
+
+    backed_threshold = param.Integer(default=256 * 2**20, bounds=(0, None), doc="""
+        The size in bytes from which backed='auto' opens an .h5ad file backed.""")
+
     uploaded_filename = param.String(
         default=None, doc="""
         If provided, will persist the uploaded AnnData file to this filename after the session ends,
@@ -81,7 +116,8 @@ class AnnDataSource(DuckDBSource):
 
     source_type = "anndata"
 
-    _opened = {}  # Track files: {filename: (adata_object, is_temporary)}
+    # The AnnData opened from each file, by path and mode: {(path, backed): (adata, is_temporary)}.
+    _opened: dict[OpenKey, tuple[AnnData, bool]] = {}
 
     # Temporary files written while serving a session, by session id. Each is dropped from
     # _opened and deleted when its session is destroyed; files opened from disk stay in _opened.
@@ -89,6 +125,10 @@ class AnnDataSource(DuckDBSource):
     # Temporary files written outside a session, deleted when the process exits.
     _process_temp_files: set[str] = set()
     _session_lock = threading.Lock()
+
+    # The version of each file in _opened, part of the key of results cached from it.
+    _versions: dict[OpenKey, tuple] = {}
+    _generation = itertools.count()
 
     def __init__(self, **params: Any):
         """Initialize AnnDataSource from an AnnData object or file path."""
@@ -109,7 +149,10 @@ class AnnDataSource(DuckDBSource):
         registrations = params.pop('_registrations', None)
         self._registrations = registrations if connection and registrations else (threading.RLock(), {})
         self._lumen_filename = None
-        wrote_temp_file = self._prepare_adata(adata)
+        self._backed = False
+        wrote_temp_file = self._prepare_adata(
+            adata, params.get("backed", "auto"), params.get("backed_threshold", self.param.backed_threshold.default)
+        )
 
         if self._adata_store and not self._component_registry:
             # Build registry only if not already provided (e.g., from create_sql_expr_source)
@@ -183,7 +226,7 @@ class AnnDataSource(DuckDBSource):
             if table_name not in self.tables:
                 self.tables[table_name] = f"SELECT * FROM {table_name}"
 
-    def _prepare_adata(self, adata) -> bool:
+    def _prepare_adata(self, adata, backed: bool | str, threshold: int) -> bool:
         """Prepare AnnData object from file path or AnnData instance.
 
         Returns whether it wrote a new temporary file for an in-memory AnnData.
@@ -192,24 +235,87 @@ class AnnDataSource(DuckDBSource):
             adata_path = str(adata)
             adata_obj = None  # Will be loaded from file
             is_temp = False
+            backed = self._opens_backed(adata_path, backed, threshold)
         elif isinstance(adata, AnnData):
             adata_obj = adata
             adata_path = adata.filename or self._create_temp_file(adata)
             is_temp = adata.filename is None
+            backed = adata.isbacked
         else:
             raise ValueError("Invalid 'adata' parameter: must be AnnData instance or path to .h5ad file.")
 
         # Used to access the *RAW* data saved on file; DO NOT use `get` method to retrieve the processed data!
         self._lumen_filename = adata_path
-        if adata_path in self._opened:
-            self._adata_store = self._opened[adata_path][0]
+        self._backed = backed
+        key = (adata_path, backed)
+        if key in self._opened and not self._changed_on_disk(key):
+            self._adata_store = self._opened[key][0]
             return False
         if isinstance(adata_obj, AnnData):
             self._adata_store = adata_obj
         else:
-            self._adata_store = ad.read_h5ad(adata_path)
-        self._opened[adata_path] = (self._adata_store, is_temp)
+            self._adata_store = ad.read_h5ad(adata_path, backed="r" if backed else None)
+        self._open(key, self._adata_store, is_temp)
         return is_temp
+
+    @classmethod
+    def _opens_backed(cls, path: str, backed: bool | str, threshold: int) -> bool:
+        """Whether the file at ``path`` is opened backed, for the ``backed`` and ``backed_threshold`` given."""
+        if backed == "auto":
+            size = cls._stat(path)[1]
+            return size is not None and size >= threshold
+        return bool(backed)
+
+    @classmethod
+    def _open(cls, key: OpenKey, adata: AnnData, is_temp: bool) -> None:
+        """Record ``adata`` as the AnnData opened from the file ``key`` names, with a new version."""
+        # A backed AnnData this replaces is not closed here: sessions may still hold it or
+        # views of it. h5py closes its file once the last of them is garbage collected.
+        previous = cls._opened.get(key)
+        if previous is not None and previous[0] is not adata:
+            cache.evict(key[0])
+        cls._opened[key] = (adata, is_temp)
+        cls._versions[key] = (*cls._stat(key[0]), next(cls._generation))
+
+    @staticmethod
+    def _stat(path: str) -> tuple[int | None, int | None]:
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return (None, None)
+        return (stat.st_mtime_ns, stat.st_size)
+
+    @classmethod
+    def _changed_on_disk(cls, key: OpenKey) -> bool:
+        """Whether the opened file ``key`` names was rewritten since it was opened."""
+        version = cls._versions.get(key)
+        on_disk = cls._stat(key[0])
+        return version is not None and on_disk != (None, None) and on_disk != version[:2]
+
+    @classmethod
+    def _close(cls, path: str) -> None:
+        """Forget the file at ``path``, opened backed or in memory."""
+        for backed in (False, True):
+            cls._opened.pop((path, backed), None)
+            cls._versions.pop((path, backed), None)
+        cache.evict(path)
+
+    @classmethod
+    def file_key(cls, adata: Any) -> tuple | None:
+        """
+        The path and version of the opened file ``adata`` is, or None when it is
+        not one (a view or a copy of one, or an AnnData no source opened). Results
+        computed from ``adata`` and cached under this key are shared by every
+        session; the version changes whenever the path is opened again, including
+        after the file was rewritten on disk, so they never outlive the data they
+        came from.
+        """
+        for key, (opened, _) in list(cls._opened.items()):
+            if opened is adata:
+                # None when the file was closed since the snapshot above.
+                version = cls._versions.get(key)
+                return None if version is None else (key[0], *version)
+        return None
 
     def _create_temp_file(self, adata: AnnData) -> str:
         """Create a temporary file for AnnData if no filename is set."""
@@ -234,7 +340,7 @@ class AnnDataSource(DuckDBSource):
                 self.param.warning(
                     "AnnDataSource was created from an in-memory AnnData object. "
                     f"Saved to a temporary file {filename} for serialization. "
-                    "Consider using backed='r' to avoid this."
+                    "Pass the path of the .h5ad file instead to avoid this."
                 )
         return filename
 
@@ -265,7 +371,7 @@ class AnnDataSource(DuckDBSource):
         with cls._session_lock:
             filenames = cls._session_temp_files.pop(session_context.id, set())
         for filename in filenames:
-            cls._opened.pop(filename, None)
+            cls._close(filename)
             Path(filename).unlink(missing_ok=True)
 
     @classmethod
@@ -294,6 +400,8 @@ class AnnDataSource(DuckDBSource):
         unique_selected_ids = pd.Index(selected_ids).unique().astype(str)
 
         present_ids = original_str_index.intersection(unique_selected_ids)
+        if len(present_ids) == len(original_str_index):
+            return slice(None)
         return sorted(present_ids.to_list())
 
     def _build_component_registry_map(self) -> ComponentRegistry:
@@ -476,35 +584,35 @@ class AnnDataSource(DuckDBSource):
         initial_obs_slice_labels: Union[slice, list[str]],
         initial_var_slice_labels: Union[slice, list[str]],
         query_filters: dict[str, Any],
-    ) -> tuple[list[str], list[str]]:
+    ) -> tuple[Union[slice, list[str]], Union[slice, list[str]]]:
         """
         Refine AnnData observation and variable slices based on query_filters.
-        Applies filters to adata.obs and adata.var.
+        Applies filters to adata.obs and adata.var; an axis no filter narrows
+        keeps its slice, so selecting everything does not list every label.
         """
-        effective_obs_names = self._adata_store.obs_names if isinstance(initial_obs_slice_labels, slice) else pd.Index(initial_obs_slice_labels)
-        effective_var_names = self._adata_store.var_names if isinstance(initial_var_slice_labels, slice) else pd.Index(initial_var_slice_labels)
+        return (
+            self._filter_axis_labels(self._adata_store.obs, initial_obs_slice_labels, query_filters),
+            self._filter_axis_labels(self._adata_store.var, initial_var_slice_labels, query_filters),
+        )
 
-        final_obs_keep_mask = pd.Series(True, index=effective_obs_names)
-        final_var_keep_mask = pd.Series(True, index=effective_var_names)
-
-        if not effective_obs_names.empty:
-            for key, value in query_filters.items():
-                if key in self._adata_store.obs.columns:
-                    obs_column_data = self._adata_store.obs.loc[effective_obs_names, key]
-                    condition = obs_column_data.isin(value) if isinstance(value, (list, tuple)) else (obs_column_data == value)
-                    final_obs_keep_mask &= condition.reindex(effective_obs_names, fill_value=False)
-
-        if not effective_var_names.empty:
-            for key, value in query_filters.items():
-                if key in self._adata_store.var.columns:
-                    var_column_data = self._adata_store.var.loc[effective_var_names, key]
-                    condition = var_column_data.isin(value) if isinstance(value, (list, tuple)) else (var_column_data == value)
-                    final_var_keep_mask &= condition.reindex(effective_var_names, fill_value=False)
-
-        final_obs_labels = effective_obs_names[final_obs_keep_mask].tolist()
-        final_var_labels = effective_var_names[final_var_keep_mask].tolist()
-
-        return final_obs_labels, final_var_labels
+    @staticmethod
+    def _filter_axis_labels(
+        frame: pd.DataFrame, labels: Union[slice, list[str]], query_filters: dict[str, Any]
+    ) -> Union[slice, list[str]]:
+        filters = {key: value for key, value in query_filters.items() if key in frame.columns}
+        if not filters:
+            return labels
+        names = frame.index if isinstance(labels, slice) else pd.Index(labels)
+        if names.empty:
+            return names.tolist()
+        keep = pd.Series(True, index=names)
+        for key, value in filters.items():
+            column = frame.loc[names, key]
+            condition = column.isin(value) if isinstance(value, (list, tuple)) else (column == value)
+            keep &= condition.reindex(names, fill_value=False)
+        if isinstance(labels, slice) and keep.all():
+            return labels
+        return names[keep.to_numpy()].tolist()
 
     def _refine_ids_from_df(self, df: pd.DataFrame, obs_ids: Any = None, var_ids: Any = None) -> tuple[Any, Any]:
         """Refine obs and var IDs based on what's present in a dataframe.
@@ -587,6 +695,9 @@ class AnnDataSource(DuckDBSource):
             if table and table in self._component_registry:
                 self._ensure_table_materialized(table)
 
+        if adata.isbacked:
+            # Operations write into the AnnData; read the cells and genes they need into memory.
+            adata = writable_copy(adata)
         for operation in self.operations:
             adata = operation(adata)
         return adata
@@ -604,7 +715,9 @@ class AnnDataSource(DuckDBSource):
         Returns
         -------
         AnnData
-            Filtered AnnData object
+            A view of the selected cells and genes, or the opened AnnData itself,
+            shared across sessions, when the selection keeps all of them and
+            there are no operations.
         """
         obs_ids = self._obs_ids_selected
         var_ids = self._var_ids_selected
@@ -624,6 +737,11 @@ class AnnDataSource(DuckDBSource):
         var_slice_labels = self._get_adata_slice_labels(self._adata_store.var_names, var_ids)
 
         final_obs_labels, final_var_labels = self._prepare_anndata_slice_from_query(obs_slice_labels, var_slice_labels, query)
+        everything = isinstance(final_obs_labels, slice) and isinstance(final_var_labels, slice)
+        if everything and not self.operations:
+            # Even a view of every cell copies .raw and costs a second; reading X through it
+            # copies X. The opened object is shared by every session: copy it to change it.
+            return self._adata_store
         adata = self._adata_store[final_obs_labels, final_var_labels]
 
         if self.operations:
@@ -790,9 +908,11 @@ class AnnDataSource(DuckDBSource):
             params['_connection'] = self._connection
             params['_registrations'] = self._registrations
         if adata is None:
-            # The file this source opened, so the new one reuses its AnnData object rather
-            # than writing an in-memory one to another temporary file.
+            # The file this source opened, in the same mode, so the new one reuses its
+            # AnnData object rather than writing an in-memory one to another temporary file.
             params['adata'] = self._lumen_filename
+            if 'backed' not in kwargs:
+                params['backed'] = self._backed
 
         sql_expr_tables = {
             table: sql_expr for table, sql_expr in tables.items()
@@ -821,8 +941,8 @@ class AnnDataSource(DuckDBSource):
             # Only a temporary file the new source wrote for itself takes the new object; a
             # file opened from disk keeps its own data for every other source opening it.
             filename = source._lumen_filename
-            if self._opened.get(filename, (None, False))[1]:
-                self._opened[filename] = (adata, True)
+            if self._opened.get((filename, False), (None, False))[1]:
+                self._open((filename, False), adata, True)
 
         # Refine selections based on what's actually present in the new tables
         obs_ids = self._obs_ids_selected
