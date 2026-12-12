@@ -164,7 +164,7 @@ def test_new_data_for_an_opened_path_evicts_the_old_entries(atlas, atlas_path):
     cache.gene_column(source._adata_store, 0)
     assert len(cache.GENE_COLUMNS) == 1
 
-    AnnDataSource._open(atlas_path, atlas.copy(), False)
+    AnnDataSource._open((atlas_path, False), atlas.copy(), False)
     assert len(cache.GENE_COLUMNS) == 0
 
 
@@ -180,7 +180,7 @@ def test_releasing_a_temp_file_evicts_its_cache_entries(atlas, atlas_path):
     gc.collect()
 
     assert {key[0][0] for key in cache.GENE_COLUMNS._entries} == {atlas_path}
-    assert temp not in AnnDataSource._versions
+    assert (temp, False) not in AnnDataSource._versions
 
 
 def test_a_file_rewritten_on_disk_is_read_again(atlas, atlas_path, column_reads):
@@ -206,9 +206,9 @@ def test_a_closed_file_is_not_opened_again_by_its_key(atlas_path):
     source = AnnDataSource(adata=atlas_path)
     adata = source._adata_store
     # A source releases the file while another thread holds the AnnData.
-    AnnDataSource._versions.pop(atlas_path)
+    AnnDataSource._versions.pop((atlas_path, False))
     assert AnnDataSource.file_key(adata) is None
-    assert atlas_path not in AnnDataSource._versions
+    assert (atlas_path, False) not in AnnDataSource._versions
 
 
 @pytest.fixture

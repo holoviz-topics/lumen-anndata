@@ -9,7 +9,8 @@ import scanpy as sc
 from hv_anndata.plotting import ClusterMap, Dotmap, ManifoldMap
 from lumen.views import View
 
-from .source import AnnDataSource
+from .cache import with_cached_genes
+from .source import AnnDataSource, writable_copy
 
 
 class AnnDataPanel(View):
@@ -62,7 +63,7 @@ class ManifoldMapPanel(AnnDataPanel):
     def _render_visualization(self):
         if self._ls is None:
             self._init_link_selections()
-        self._manifold_map = ManifoldMap(adata=self.adata, ls=self._ls)
+        self._manifold_map = ManifoldMap(adata=with_cached_genes(self.adata), ls=self._ls)
         return self._manifold_map
 
 
@@ -81,9 +82,10 @@ class RankGenesGroupsTracksplotPanel(AnnDataPanel):
     def __init__(self, **params):
         super().__init__(**params)
         # Ranking and plotting write into uns (rankings, a dendrogram, category
-        # colours), and the opened AnnData is shared by every session.
-        if AnnDataSource.file_key(self.adata) is not None:
-            self.adata = self.adata.copy()
+        # colours); the opened AnnData is shared by every session and a backed
+        # one, or a view of it, cannot be written to.
+        if AnnDataSource.file_key(self.adata) is not None or self.adata.isbacked:
+            self.adata = writable_copy(self.adata)
 
     def _compute_required(self) -> bool:
         sc.tl.rank_genes_groups(self.adata, groupby=self.groupby)

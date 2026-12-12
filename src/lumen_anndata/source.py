@@ -34,6 +34,18 @@ from . import cache
 ComponentInfo = dict[str, Union[Any, str, bool, None, pd.DataFrame, np.ndarray]]
 ComponentRegistry = dict[str, ComponentInfo]
 
+# A file opened by an AnnDataSource: its path and whether it is opened backed.
+OpenKey = tuple[str, bool]
+
+
+def writable_copy(adata: AnnData) -> AnnData:
+    """
+    An in-memory copy of ``adata`` that is safe to change. A backed AnnData,
+    or a view of one, is read into memory with only the cells and genes it
+    holds; the file is never written.
+    """
+    return adata.to_memory(copy=True) if adata.isbacked else adata.copy()
+
 
 class AnnDataSource(DuckDBSource):
     """AnnDataSource provides a Lumen DuckDB wrapper for AnnData datasets.
@@ -65,6 +77,23 @@ class AnnDataSource(DuckDBSource):
         Operations to apply to the AnnData object
         ONLY when getting data with return_type='anndata'.""")
 
+    backed = param.Selector(default="auto", objects=["auto", True, False], doc="""
+        Whether to open an .h5ad file backed, reading its expression matrix X
+        from disk only when a gene or a subset of cells is needed, instead of
+        loading it into memory. Everything except X (and raw.X) is still read
+        into memory, including layers and obsp, so backed mode saves the most
+        when X is the bulk of the file. Backed files start much faster and use
+        far less memory, but the first read of each gene scans the matrix on
+        disk; gene columns are cached across sessions afterwards. A file opened
+        backed stays open and locked while it is served: replace it by writing
+        a new file and moving it over the old path with ``os.replace``, never
+        by writing it in place. 'auto' opens a file backed when it is at least
+        ``backed_threshold`` bytes on disk. Ignored when ``adata`` is an
+        AnnData object, whose own mode is kept.""")
+
+    backed_threshold = param.Integer(default=256 * 2**20, bounds=(0, None), doc="""
+        The size in bytes from which backed='auto' opens an .h5ad file backed.""")
+
     uploaded_filename = param.String(
         default=None, doc="""
         If provided, will persist the uploaded AnnData file to this filename after the session ends,
@@ -76,19 +105,20 @@ class AnnDataSource(DuckDBSource):
 
     source_type = "anndata"
 
-    _opened = {}  # Track files: {filename: (adata_object, is_temporary)}
+    # The AnnData opened from each file, by path and mode: {(path, backed): (adata, is_temporary)}.
+    _opened: dict[OpenKey, tuple[AnnData, bool]] = {}
 
-    # Live sources per file. A file stays open, and a temporary file on disk,
+    # Live sources per file and mode. A file stays open, and a temporary file on disk,
     # until the last source using it is garbage collected, so a source cached
     # across sessions keeps its file however it was first opened.
     # Finalizers can run during garbage collection inside a locked section, so
     # they only queue a release; the queue is applied once the lock is free.
-    _refs: dict[str, int] = {}
-    _released: deque[str] = deque()
+    _refs: dict[OpenKey, int] = {}
+    _released: deque[OpenKey] = deque()
     _lock = threading.Lock()
 
     # The version of each file in _opened, part of the key of results cached from it.
-    _versions: dict[str, tuple] = {}
+    _versions: dict[OpenKey, tuple] = {}
     _generation = itertools.count()
 
     def __init__(self, **params: Any):
@@ -104,7 +134,10 @@ class AnnDataSource(DuckDBSource):
         self._obs_ids_selected = params.pop('_obs_ids_selected', None)
         self._var_ids_selected = params.pop('_var_ids_selected', None)
         self._lumen_filename = None
-        self._prepare_adata(adata)
+        self._backed = False
+        self._prepare_adata(
+            adata, params.get("backed", "auto"), params.get("backed_threshold", self.param.backed_threshold.default)
+        )
 
         initial_mirrors = {}
         if self._adata_store:
@@ -175,44 +208,58 @@ class AnnDataSource(DuckDBSource):
             if table_name not in self.tables:
                 self.tables[table_name] = f"SELECT * FROM {table_name}"
 
-    def _prepare_adata(self, adata):
+    def _prepare_adata(self, adata, backed: bool | str, threshold: int):
         """Prepare AnnData object from file path or AnnData instance."""
         if isinstance(adata, (str, Path)):
             adata_path = str(adata)
             adata_obj = None  # Will be loaded from file
             is_temp = False
+            backed = self._opens_backed(adata_path, backed, threshold)
         elif isinstance(adata, AnnData):
             adata_obj = adata
             adata_path = adata.filename or self._create_temp_file(adata)
             is_temp = adata.filename is None
+            backed = adata.isbacked
         else:
             raise ValueError("Invalid 'adata' parameter: must be AnnData instance or path to .h5ad file.")
 
+        key: OpenKey = (adata_path, backed)
         # Used to access the *RAW* data saved on file; DO NOT use `get` method to retrieve the processed data!
         # The file is read under the class-wide lock so concurrent sources never
         # read it twice; this serialises reads of unrelated files too.
         with self._lock:
-            if adata_path in self._opened and not self._changed_on_disk(adata_path):
-                self._adata_store = self._opened[adata_path][0]
+            if key in self._opened and not self._changed_on_disk(key):
+                self._adata_store = self._opened[key][0]
             else:
                 if isinstance(adata_obj, AnnData):
                     self._adata_store = adata_obj
                 else:
-                    self._adata_store = ad.read_h5ad(adata_path)
-                self._open(adata_path, self._adata_store, is_temp)
-            self._refs[adata_path] = self._refs.get(adata_path, 0) + 1
-            weakref.finalize(self, type(self)._release, adata_path)
+                    self._adata_store = ad.read_h5ad(adata_path, backed="r" if backed else None)
+                self._open(key, self._adata_store, is_temp)
+            self._refs[key] = self._refs.get(key, 0) + 1
+            weakref.finalize(self, type(self)._release, key)
         self._drain_releases()
         self._lumen_filename = adata_path
+        self._backed = backed
 
     @classmethod
-    def _open(cls, path: str, adata: AnnData, is_temp: bool) -> None:
-        """Record ``adata`` as the AnnData opened from ``path``, with a new version."""
-        previous = cls._opened.get(path)
+    def _opens_backed(cls, path: str, backed: bool | str, threshold: int) -> bool:
+        """Whether the file at ``path`` is opened backed, for the ``backed`` and ``backed_threshold`` given."""
+        if backed == "auto":
+            size = cls._stat(path)[1]
+            return size is not None and size >= threshold
+        return bool(backed)
+
+    @classmethod
+    def _open(cls, key: OpenKey, adata: AnnData, is_temp: bool) -> None:
+        """Record ``adata`` as the AnnData opened from the file ``key`` names, with a new version."""
+        # A backed AnnData this replaces is not closed here: sessions may still hold it or
+        # views of it. h5py closes its file once the last of them is garbage collected.
+        previous = cls._opened.get(key)
         if previous is not None and previous[0] is not adata:
-            cache.evict(path)
-        cls._opened[path] = (adata, is_temp)
-        cls._versions[path] = (*cls._stat(path), next(cls._generation))
+            cache.evict(key[0])
+        cls._opened[key] = (adata, is_temp)
+        cls._versions[key] = (*cls._stat(key[0]), next(cls._generation))
 
     @staticmethod
     def _stat(path: str) -> tuple[int | None, int | None]:
@@ -223,16 +270,18 @@ class AnnDataSource(DuckDBSource):
         return (stat.st_mtime_ns, stat.st_size)
 
     @classmethod
-    def _changed_on_disk(cls, path: str) -> bool:
-        """Whether the opened file at ``path`` was rewritten since it was opened."""
-        version = cls._versions.get(path)
-        on_disk = cls._stat(path)
+    def _changed_on_disk(cls, key: OpenKey) -> bool:
+        """Whether the opened file ``key`` names was rewritten since it was opened."""
+        version = cls._versions.get(key)
+        on_disk = cls._stat(key[0])
         return version is not None and on_disk != (None, None) and on_disk != version[:2]
 
     @classmethod
     def _close(cls, path: str) -> None:
-        cls._opened.pop(path, None)
-        cls._versions.pop(path, None)
+        """Forget the file at ``path``, opened backed or in memory."""
+        for backed in (False, True):
+            cls._opened.pop((path, backed), None)
+            cls._versions.pop((path, backed), None)
         cache.evict(path)
 
     @classmethod
@@ -245,11 +294,11 @@ class AnnDataSource(DuckDBSource):
         after the file was rewritten on disk, so they never outlive the data they
         came from.
         """
-        for path, (opened, _) in list(cls._opened.items()):
+        for key, (opened, _) in list(cls._opened.items()):
             if opened is adata:
                 # None when the file was closed since the snapshot above.
-                version = cls._versions.get(path)
-                return None if version is None else (path, *version)
+                version = cls._versions.get(key)
+                return None if version is None else (key[0], *version)
         return None
 
     def _create_temp_file(self, adata: AnnData) -> str:
@@ -275,14 +324,14 @@ class AnnDataSource(DuckDBSource):
                 self.param.warning(
                     "AnnDataSource was created from an in-memory AnnData object. "
                     f"Saved to a temporary file {filename} for serialization. "
-                    "Consider using backed='r' to avoid this."
+                    "Pass the path of the .h5ad file instead to avoid this."
                 )
         return filename
 
     @classmethod
-    def _release(cls, filename: str) -> None:
-        """Drop one source's hold on *filename*; the last one closes it and deletes a temporary file."""
-        cls._released.append(filename)
+    def _release(cls, key: OpenKey) -> None:
+        """Drop one source's hold on *key*; the last one closes it and deletes a temporary file."""
+        cls._released.append(key)
         cls._drain_releases()
 
     @classmethod
@@ -296,17 +345,17 @@ class AnnDataSource(DuckDBSource):
     @classmethod
     def _apply_releases(cls) -> None:
         while cls._released:
-            filename = cls._released.popleft()
-            count = cls._refs.get(filename, 0) - 1
+            key = cls._released.popleft()
+            count = cls._refs.get(key, 0) - 1
             if count > 0:
-                cls._refs[filename] = count
+                cls._refs[key] = count
                 continue
-            cls._refs.pop(filename, None)
-            entry = cls._opened.pop(filename, None)
-            cls._versions.pop(filename, None)
-            cache.evict(filename)
+            cls._refs.pop(key, None)
+            entry = cls._opened.pop(key, None)
+            cls._versions.pop(key, None)
+            cache.evict(key[0])
             if entry is not None and entry[1]:
-                Path(filename).unlink(missing_ok=True)
+                Path(key[0]).unlink(missing_ok=True)
 
     @staticmethod
     def _get_adata_slice_labels(
@@ -583,6 +632,9 @@ class AnnDataSource(DuckDBSource):
             if table and table in self._component_registry:
                 self._ensure_table_materialized(table)
 
+        if adata.isbacked:
+            # Operations write into the AnnData; read the cells and genes they need into memory.
+            adata = writable_copy(adata)
         for operation in self.operations:
             adata = operation(adata)
         return adata
@@ -790,9 +842,11 @@ class AnnDataSource(DuckDBSource):
         if 'uri' not in kwargs and 'initializers' not in kwargs and adata is None:
             params['_connection'] = self._connection
         if adata is None:
-            # The file this source opened, so the new one reuses its AnnData object rather
-            # than writing an in-memory one to another temporary file.
+            # The file this source opened, in the same mode, so the new one reuses its
+            # AnnData object rather than writing an in-memory one to another temporary file.
             params['adata'] = self._lumen_filename
+            if 'backed' not in kwargs:
+                params['backed'] = self._backed
 
         sql_expr_tables = {
             table: sql_expr for table, sql_expr in tables.items()
@@ -821,9 +875,9 @@ class AnnDataSource(DuckDBSource):
             # Only a file written for this source may hold its own AnnData; a file
             # shared with other sources keeps the object it was opened with.
             with self._lock:
-                entry = self._opened.get(source._lumen_filename)
+                entry = self._opened.get((source._lumen_filename, False))
                 if entry is not None and entry[1]:
-                    self._open(source._lumen_filename, adata, True)
+                    self._open((source._lumen_filename, False), adata, True)
             self._drain_releases()
 
         # Refine selections based on what's actually present in the new tables
