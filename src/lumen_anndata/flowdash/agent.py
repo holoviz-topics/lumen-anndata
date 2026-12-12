@@ -26,12 +26,14 @@ _graph.PIPELINE_PORTS.update(PIPELINE_PORTS)
 
 # The node each tool places, so listing its component as sensitive holds the tool back
 # for approval, as it does Lumen's own placing tools.
-COMPONENT_TOOLS.update({
+TOOL_COMPONENTS = {
     "add_manifold_map": MANIFOLD_MAP_ID,
     "add_leiden": LEIDEN_ID,
     "add_tracksplot": TRACKSPLOT_ID,
     "add_clustermap": CLUSTERMAP_ID,
-})
+}
+# For agents a host builds with create_agent on a panel-flowdash without AgentTools.places.
+COMPONENT_TOOLS.update(TOOL_COMPONENTS)
 
 INSTRUCTIONS = f"""
 ## Single-cell data (AnnData)
@@ -40,7 +42,8 @@ metadata such as clusters, samples and QC metrics), var one row per gene (var_id
 obsm_* tables the embeddings. Answer questions about cell counts and metadata with SQL on
 obs as usual.
 For single-cell analyses, use the AnnData tools on a node that outputs the cells: a table
-node of obs, a filter node, or a SQL node whose query keeps obs_id.
+node of obs, a filter node, or a SQL node whose query keeps obs_id. They take a node, not a
+table: without one, first place add_sql(source=<the AnnData source>, sql="SELECT * FROM obs").
 - describe_cells lists the embeddings, the categorical obs columns and what is precomputed.
 - add_manifold_map shows a UMAP, t-SNE or PCA embedding coloured by an obs column or a gene.
   Its selected output carries the cells the user lassoes on it (every cell until they do),
@@ -57,11 +60,19 @@ Ground answers about scanpy in what the tools return, and say so when they canno
 """
 
 
+# Told when a node's data are not cells, e.g. a table of another source named like cells.
+CELLS_HINT = (
+    "The AnnData tools take a node, not a table: first place the cells with "
+    "add_sql(source=<the AnnData source from list_tables>, name='cells', sql='SELECT * FROM obs') "
+    "and pass that node."
+)
+
+
 def _cells(ctx: RunContext[FlowDashDeps], data: str) -> tuple[str, Any]:
     """The port of node ``data`` that carries cells, and their AnnData object."""
     ops = ctx.deps.ops
     if data not in _graph.nodes(ops):
-        raise ModelRetry(f"No node {data!r}.")
+        raise ModelRetry(f"No node {data!r}. {CELLS_HINT}")
     port = _graph.pipeline_port(ops, data)
     if port is None:
         raise ModelRetry(
@@ -77,7 +88,7 @@ def _cells(ctx: RunContext[FlowDashDeps], data: str) -> tuple[str, Any]:
     try:
         return port, pipeline_adata(pipeline)
     except ValueError as exc:
-        raise ModelRetry(str(exc)) from exc
+        raise ModelRetry(f"{exc} {CELLS_HINT}") from exc
 
 
 def _check_column(adata: Any, column: str, genes: bool = False) -> None:
@@ -241,8 +252,24 @@ def anndata_toolset() -> FunctionToolset[FlowDashDeps]:
     )
 
 
+def agent_tools():
+    """The AnnData tools and their instructions, which FlowDash offers its assistant and Explore agent.
+
+    ``lumen_anndata.flowdash`` declares them as its ``__flowdash_agent_tools__``,
+    so every app serving its components gives both agents these tools.
+    """
+    from panel_flowdash.agent import AgentTools
+
+    return AgentTools(anndata_toolset(), instructions=INSTRUCTIONS, places=TOOL_COMPONENTS)
+
+
 def create_agent(model: Any, *, base: Any = None, **kwargs: Any):
-    """Lumen's FlowDash agent, made by ``base`` (``lumen.agent.create_agent``), with the AnnData tools."""
+    """Lumen's FlowDash agent, made by ``base`` (``lumen.agent.create_agent``), with the AnnData tools.
+
+    An app serving ``lumen_anndata.flowdash`` as a component library offers
+    these tools to its agents already (see ``agent_tools``); this is for a
+    host making an agent of its own.
+    """
     if base is None:
         from lumen.agent import create_agent as base
 
