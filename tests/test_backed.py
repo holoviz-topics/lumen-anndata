@@ -210,6 +210,24 @@ def test_a_map_of_a_backed_file_reads_each_gene_once(atlas, atlas_path, monkeypa
     assert cache.with_cached_genes(atlas) is atlas
 
 
+def test_a_manifold_map_node_colours_a_backed_file_by_a_gene(atlas_path):
+    pytest.importorskip("lumen.flowdash")
+    import panel as pn
+
+    from lumen.flowdash.nodes import table_pipeline
+
+    from lumen_anndata.flowdash import ManifoldMapNode
+
+    source = AnnDataSource(adata=atlas_path, backed=True, sticky_selection=False)
+    node = ManifoldMapNode(pipeline=table_pipeline(source, "obs", 1000))
+    assert node._error is None, node._error
+    view = node._object
+    assert not view.adata.isbacked and node._adata_shown is source._adata_store
+    view.param.update(color_by_dim="cols", color_by="ENSG3")
+    pn.panel(view).get_root()
+    assert len(cache.GENE_COLUMNS) == 1
+
+
 def test_a_backed_file_replaced_on_disk_is_opened_again(atlas, atlas_path, tmp_path):
     source = AnnDataSource(adata=atlas_path, backed=True)
     old = source._adata_store

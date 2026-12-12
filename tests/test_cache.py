@@ -89,7 +89,7 @@ def test_lru_cache_evicts_by_key():
 
 
 def test_all_cells_returns_the_opened_anndata_without_slicing(atlas_path):
-    source = AnnDataSource(adata=atlas_path)
+    source = AnnDataSource(adata=atlas_path, sticky_selection=False)
     assert source.get("obs", return_type="anndata") is source._adata_store
 
     # A selection that names every cell, as a manifold map's unselected output does.
@@ -98,7 +98,7 @@ def test_all_cells_returns_the_opened_anndata_without_slicing(atlas_path):
 
 
 def test_a_filter_that_keeps_every_cell_does_not_slice(atlas_path):
-    source = AnnDataSource(adata=atlas_path)
+    source = AnnDataSource(adata=atlas_path, sticky_selection=False)
     everything = source.get("obs", return_type="anndata", cell_type=["B", "T", "NK"])
     assert everything is source._adata_store
     b_cells = source.get("obs", return_type="anndata", cell_type="B")
@@ -183,6 +183,38 @@ def test_releasing_a_temp_file_evicts_its_cache_entries(atlas, atlas_path):
     assert (temp, False) not in AnnDataSource._versions
 
 
+def test_embedding_figures_are_drawn_once_for_every_session(atlas_path, monkeypatch):
+    pytest.importorskip("lumen.flowdash")
+    pytest.importorskip("matplotlib")
+    from lumen.flowdash.nodes import filtered_pipeline, table_pipeline
+
+    from lumen_anndata.flowdash import EmbeddingFigureNode, static
+
+    renders = []
+    png = static.png
+    monkeypatch.setattr(static, "png", lambda figure, **kw: renders.append(figure) or png(figure, **kw))
+
+    def figure(source, **params):
+        node = EmbeddingFigureNode(pipeline=table_pipeline(source, "obs", 1000), **params)
+        assert node._error is None, node._error
+        return node._object.object
+
+    first = AnnDataSource(adata=atlas_path, sticky_selection=False)
+    second = first.create_sql_expr_source({"obs": "SELECT * FROM obs"})
+    shown = figure(first, color_by="cell_type")
+    assert figure(second, color_by="cell_type") == shown
+    assert len(renders) == 1
+
+    figure(second, color_by="cell_type", highlight=["B"])
+    figure(second, genes=["G1"])
+    assert len(renders) == 3
+
+    b_cells = filtered_pipeline(table_pipeline(second, "obs", 1000), "cell_type", ["B"])
+    node = EmbeddingFigureNode(pipeline=b_cells, color_by="cell_type")
+    assert node._error is None and node._object.object != shown
+    assert len(renders) == 4
+
+
 def test_a_file_rewritten_on_disk_is_read_again(atlas, atlas_path, column_reads):
     source = AnnDataSource(adata=atlas_path)
     old_key = AnnDataSource.file_key(source._adata_store)
@@ -250,3 +282,30 @@ def test_leiden_clusters_a_copy_of_the_opened_anndata(atlas_path):
     pipeline = LeidenComputation.instance(resolution=0.5)(Pipeline(source=source, table="obs"), None)
     assert "leiden_0.5" in pipeline.source._adata_store.obs
     assert "leiden_0.5" not in shared.obs and "neighbors" not in shared.uns
+
+
+def test_a_map_export_is_drawn_once_per_view(atlas, tmp_path, monkeypatch):
+    pytest.importorskip("lumen.flowdash")
+    from lumen.flowdash.nodes import table_pipeline
+    from panel_flowdash.export import ExportContext
+
+    from lumen_anndata.flowdash import ManifoldMapNode, static
+
+    atlas.obs["batch"] = pd.Categorical(["a", "b"] * 20)
+    atlas_path = str(tmp_path / "batches.h5ad")
+    atlas.write_h5ad(atlas_path)
+    renders = []
+    png = static.png
+    monkeypatch.setattr(static, "png", lambda figure, **kw: renders.append(figure) or png(figure, **kw))
+
+    def export(color_by):
+        source = AnnDataSource(adata=atlas_path, sticky_selection=False)
+        node = ManifoldMapNode(pipeline=table_pipeline(source, "obs", 1000), color_by=color_by)
+        assert node._error is None, node._error
+        return node.__export__(ExportContext(node="map")).png
+
+    shown = export(color_by="cell_type")
+    assert export(color_by="cell_type") == shown
+    assert len(renders) == 1
+    assert export(color_by="batch") != shown
+    assert len(renders) == 2

@@ -3,6 +3,8 @@ Tests for lumen_anndata.source.AnnDataSource
 """
 
 import gc
+import subprocess
+import sys
 import threading
 
 from collections import deque
@@ -616,20 +618,28 @@ def test_a_temporary_file_lives_as_long_as_a_source_uses_it(file_refs, fixed_sam
     assert not Path(filename).exists()
 
 
-def test_a_released_file_on_disk_is_read_again_and_kept(file_refs, fixed_sample_anndata, tmp_path):
+def test_a_file_on_disk_stays_open_after_its_last_source(file_refs, fixed_sample_anndata, tmp_path, monkeypatch):
     path = str(tmp_path / "data.h5ad")
     fixed_sample_anndata.write_h5ad(path)
+    reads = []
+    read_h5ad = ad.read_h5ad
+    monkeypatch.setattr(ad, "read_h5ad", lambda *args, **kwargs: reads.append(args) or read_h5ad(*args, **kwargs))
 
-    source = AnnDataSource(adata=path)
+    doc = _session_doc("a")
+    with set_curdoc(doc):
+        source = AnnDataSource(adata=path)
     first_store = source._adata_store
+    _end_session(doc)
     del source
     gc.collect()
-    assert (path, False) not in AnnDataSource._opened
+    assert (path, False) in AnnDataSource._opened
+    assert (path, False) not in AnnDataSource._refs
     assert Path(path).exists()
 
-    source = AnnDataSource(adata=path)
-    assert source._adata_store is not first_store
-    assert source._adata_store.n_obs == fixed_sample_anndata.n_obs
+    with set_curdoc(_session_doc("b")):
+        source = AnnDataSource(adata=path)
+    assert source._adata_store is first_store
+    assert len(reads) == 1
 
 
 def test_sql_expr_sources_keep_the_file_of_their_parent(file_refs, fixed_sample_anndata, tmp_path):
@@ -677,7 +687,7 @@ def test_sources_opened_from_many_threads_share_one_entry(file_refs, fixed_sampl
     assert len({id(source._adata_store) for source in sources}) == 1
     sources.clear()
     gc.collect()
-    assert (filename, False) not in AnnDataSource._opened
+    assert (filename, False) not in AnnDataSource._refs
 
 
 def test_ending_a_session_keeps_a_file_opened_outside_it(file_refs, fixed_sample_anndata, tmp_path, monkeypatch):
@@ -731,12 +741,31 @@ def test_a_derived_anndata_replaces_its_own_temporary_file(file_refs, fixed_samp
 
 
 def test_an_upload_is_released_with_its_last_source(file_refs, fixed_sample_anndata):
-    source = AnnDataSource(adata=fixed_sample_anndata, uploaded_filename="upload.h5ad")
+    doc = _session_doc("a")
+    with set_curdoc(doc):
+        source = AnnDataSource(adata=fixed_sample_anndata, uploaded_filename="upload.h5ad")
     filename = source._lumen_filename
     assert AnnDataSource._refs[(filename, False)] == 1
+
+    _end_session(doc)
+    assert (filename, False) in AnnDataSource._opened
+    assert Path(filename).exists()
 
     del source
     gc.collect()
 
     assert (filename, False) not in AnnDataSource._opened
+    assert not Path(filename).exists()
+
+
+def test_a_temporary_file_still_in_use_is_deleted_at_exit(tmp_path):
+    script = """
+import anndata as ad, numpy as np
+from lumen_anndata.source import AnnDataSource
+source = AnnDataSource(adata=ad.AnnData(np.ones((2, 2), dtype=np.float32)))
+print(source._lumen_filename)
+"""
+    result = subprocess.run([sys.executable, "-c", script], cwd=tmp_path, capture_output=True, text=True, check=True)
+    filename = result.stdout.strip().splitlines()[-1]
+    assert filename.endswith(".h5ad")
     assert not Path(filename).exists()
