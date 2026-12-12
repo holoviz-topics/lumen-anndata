@@ -9,6 +9,8 @@ import scanpy as sc
 from hv_anndata.plotting import ClusterMap, ManifoldMap
 from lumen.views import View
 
+from .source import AnnDataSource
+
 
 class AnnDataPanel(View):
 
@@ -75,6 +77,13 @@ class RankGenesGroupsTracksplotPanel(AnnDataPanel):
     )
 
     view_type = "rank_genes_groups_tracksplot"
+
+    def __init__(self, **params):
+        super().__init__(**params)
+        # Ranking and plotting write into uns (rankings, a dendrogram, category
+        # colours), and the opened AnnData is shared by every session.
+        if AnnDataSource.file_key(self.adata) is not None:
+            self.adata = self.adata.copy()
 
     def _compute_required(self) -> bool:
         sc.tl.rank_genes_groups(self.adata, groupby=self.groupby)

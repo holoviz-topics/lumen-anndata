@@ -213,6 +213,7 @@ def test_get_adata_slice_labels(fixed_sample_anndata):
     source = AnnDataSource(adata=fixed_sample_anndata)
     original_index = pd.Index(["a", "b", "c", "d"])
     assert source._get_adata_slice_labels(original_index, None) == slice(None)
+    assert source._get_adata_slice_labels(original_index, ["d", "c", "b", "a"]) == slice(None)
     assert source._get_adata_slice_labels(original_index, ["b", "d", "e"]) == ["b", "d"]
     assert source._get_adata_slice_labels(original_index, pd.Series(["c", "a", "c"])) == ["a", "c"]
     assert source._get_adata_slice_labels(original_index, np.array([1, 2], dtype=object)) == []

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -60,8 +61,11 @@ def _symbol(name: Any) -> str:
 
 
 def gene_values(adata: Any, gene: str) -> np.ndarray:
-    """The expression of ``gene``, a var name or a symbol, in every cell."""
-    from scipy.sparse import issparse
+    """
+    The expression of ``gene``, a var name or a symbol, in every cell. A gene
+    of an opened file is read once and shared by every session and view of it.
+    """
+    from ..cache import gene_column
 
     if gene in adata.var_names:
         index = adata.var_names.get_loc(gene)
@@ -74,9 +78,7 @@ def gene_values(adata: Any, gene: str) -> np.ndarray:
         if not len(matches):
             raise ValueError(f"No gene {gene!r} in the cells' var names or symbols.")
         index = int(matches[0])
-    values = adata.X[:, index]
-    values = values.toarray() if issparse(values) else np.asarray(values)
-    return values.ravel().astype(float)
+    return gene_column(adata, index)
 
 
 def _frame(x: np.ndarray, y: np.ndarray, **columns: Any) -> pd.DataFrame:
@@ -265,7 +267,29 @@ def values_figure(
     return figure
 
 
-def png(figure: Any, dpi: int | None = None) -> bytes:
+def png(figure: Any, dpi: int | None = None, tight: bool = False) -> bytes:
     buffer = io.BytesIO()
-    figure.savefig(buffer, format="png", dpi=dpi or figure.dpi, facecolor=figure.get_facecolor())
+    figure.savefig(
+        buffer, format="png", dpi=dpi or figure.dpi, facecolor=figure.get_facecolor(),
+        bbox_inches="tight" if tight else None,
+    )
     return buffer.getvalue()
+
+
+def cached_png(
+    adata: Any, params: tuple, render: Callable[[], Any], dpi: int | None = None, tight: bool = False,
+) -> bytes:
+    """
+    The PNG of the figure ``render`` draws of ``adata``, drawn once per opened
+    file, cells and ``params`` (everything else the figure depends on) and
+    shared by every session.
+    """
+    from ..cache import FIGURES, cells_key, resolve
+
+    def draw():
+        return png(render(), dpi=dpi, tight=tight)
+
+    key, _, positions = resolve(adata)
+    if key is None:
+        return draw()
+    return FIGURES.get_or_compute((key, "figure", cells_key(positions), params, dpi, tight), draw)
