@@ -1,5 +1,7 @@
 """lumen-anndata's FlowDash nodes, agent tools and starter dashboard."""
 
+import hashlib
+
 from types import SimpleNamespace
 
 import pytest
@@ -7,8 +9,11 @@ import pytest
 pytest.importorskip("lumen.flowdash")
 pytest.importorskip("panel_flowdash")
 
+import holoviews as hv
 import scanpy as sc
+import scipy.sparse as sp
 
+from bokeh.models import Legend
 from lumen.agent import _graph
 from lumen.flowdash import COMPONENTS as LUMEN_COMPONENTS, SOURCE_ID, TABLE_ID
 from lumen.flowdash.nodes import bind_source, filtered_pipeline, table_pipeline
@@ -20,13 +25,13 @@ from pydantic_ai import ModelRetry
 from lumen_anndata.flowdash import (
     CLUSTERMAP_ID, COMPONENTS, LEIDEN_ID, MANIFOLD_MAP_ID, TRACKSPLOT_ID,
     ClustermapNode, LeidenNode, ManifoldMapNode, TracksplotNode,
-    nodes as nodes_module, pipeline_adata,
+    app as app_module, nodes as nodes_module, pipeline_adata,
 )
 from lumen_anndata.flowdash.agent import (
     add_clustermap, add_leiden, add_manifold_map, add_selection_sql,
     add_tracksplot, describe_cells,
 )
-from lumen_anndata.flowdash.app import starter_dashboard
+from lumen_anndata.flowdash.app import anndata_sources, starter_dashboard
 from lumen_anndata.source import AnnDataSource
 
 
@@ -35,9 +40,19 @@ def adata():
     return sc.datasets.pbmc68k_reduced()
 
 
-@pytest.fixture
-def source(adata):
-    return AnnDataSource(adata=adata.copy(), sticky_selection=False)
+@pytest.fixture(params=["in_memory", "backed"])
+def source(request, adata, tmp_path):
+    """The cells in memory, or opened backed from a file that nothing may write to."""
+    if request.param == "in_memory":
+        yield AnnDataSource(adata=adata.copy(), sticky_selection=False)
+        return
+    path = tmp_path / "pbmc68k_reduced.h5ad"
+    adata.write_h5ad(path)
+    written = hashlib.sha256(path.read_bytes()).hexdigest()
+    source = AnnDataSource(adata=str(path), backed=True, sticky_selection=False)
+    assert source._adata_store.isbacked
+    yield source
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == written
 
 
 @pytest.fixture
@@ -142,6 +157,27 @@ def test_only_the_latest_id_tables_stay_registered(source, monkeypatch):
     assert source.execute(f'SELECT * FROM "{source.ids_table(["c"])}"')["obs_id"].tolist() == ["c"]
 
 
+def test_manifold_map_fills_its_tile_and_sits_flat_on_it(cells):
+    view = ManifoldMapNode(pipeline=cells)._object
+    assert view.__panel__().sizing_mode == "stretch_both"
+    figure = hv.render(view._plot_view())
+    assert figure.background_fill_alpha == 0 and figure.border_fill_alpha == 0
+    assert figure.min_width == figure.min_height == nodes_module.MAP_MIN_SIZE
+
+
+def test_manifold_map_opens_its_controls_over_the_plot(cells):
+    view = ManifoldMapNode(pipeline=cells)._object
+    assert view.controls == "drawer"
+    assert not view.drawer_open
+
+
+def test_manifold_map_legend_sits_below_the_cells(cells):
+    view = ManifoldMapNode(pipeline=cells, color_by="bulk_labels")._object
+    figure = hv.render(view._plot_view())
+    assert any(isinstance(item, Legend) for item in figure.below)
+    assert not any(isinstance(item, Legend) for item in figure.center)
+
+
 def test_manifold_map_reports_an_unknown_colour(cells):
     node = ManifoldMapNode(pipeline=cells, color_by="nope")
     assert node._error.startswith("No color by 'nope'")
@@ -153,6 +189,27 @@ def test_leiden_clusters_the_filtered_cells(dendritic):
     clustered = node.clustered()
     assert "leiden_0.5" in clustered.data.columns and len(clustered.data) == 240
     assert node.__flowdash_preview__().endswith("of 240 cells in column leiden_0.5")
+
+
+def test_leiden_on_every_cell_of_a_backed_file_reads_no_x(adata, tmp_path, no_x_reads):
+    pytest.importorskip("leidenalg")
+    path = tmp_path / "pbmc68k_reduced.h5ad"
+    # Stored as CSR, as no_x_reads guards only sparse reads of a backed X.
+    stored = adata.copy()
+    stored.X = sp.csr_matrix(stored.X)
+    raw = stored.raw.to_adata()
+    raw.X = sp.csr_matrix(raw.X)
+    stored.raw = raw
+    stored.write_h5ad(path)
+    expected = LeidenNode(pipeline=table_pipeline(AnnDataSource(adata=adata.copy()), "obs", 100_000)).clustered()
+    source = AnnDataSource(adata=str(path), backed=True)
+    with no_x_reads():
+        node = LeidenNode(pipeline=table_pipeline(source, "obs", 100_000))
+        clustered = node.clustered()
+        assert node._error is None and len(clustered.data) == adata.n_obs
+    # The clustered source reads X from the same file, rather than from a copy it wrote.
+    assert clustered.source._lumen_filename == str(path) and clustered.source._adata_store.isbacked
+    assert (clustered.data["leiden_1.0"] == expected.data["leiden_1.0"]).all()
 
 
 def test_tracksplot_ranks_the_groups_it_is_given(dendritic):
@@ -292,3 +349,26 @@ def test_a_node_of_other_data_is_refused_with_how_to_get_cells(ctx, monkeypatch)
     monkeypatch.setattr("lumen_anndata.flowdash.agent.pipeline_adata", not_cells)
     with pytest.raises(ModelRetry, match=r"DuckDBSource\. .*SELECT \* FROM obs"):
         add_manifold_map(ctx, "cells", "map")
+
+
+def test_anndata_sources_opens_an_h5ad_file_itself(adata, tmp_path, monkeypatch):
+    monkeypatch.setattr(AnnDataSource.param.backed_threshold, "default", 0)
+    loads = []
+    load_adata = app_module.load_adata
+    monkeypatch.setattr(app_module, "load_adata", lambda data: loads.append(data) or load_adata(data))
+    path = tmp_path / "atlas.h5ad"
+    adata.write_h5ad(path)
+    session_files = {key: set(files) for key, files in AnnDataSource._session_temp_files.items()}
+    process_files = set(AnnDataSource._process_temp_files)
+
+    [source] = anndata_sources([path])
+    assert source._lumen_filename == str(path)
+    assert source._adata_store.isbacked
+    assert not source.sticky_selection
+    assert {key: set(files) for key, files in AnnDataSource._session_temp_files.items()} == session_files
+    assert AnnDataSource._process_temp_files == process_files
+    assert loads == []
+
+    [example] = anndata_sources(["pbmc68k_reduced"])
+    assert loads == ["pbmc68k_reduced"]
+    assert not example._adata_store.isbacked
