@@ -632,10 +632,10 @@ class AnnDataSource(DuckDBSource):
             if table and table in self._component_registry:
                 self._ensure_table_materialized(table)
 
-        if adata.isbacked:
-            # Operations write into the AnnData; read the cells and genes they need into memory.
-            adata = writable_copy(adata)
         for operation in self.operations:
+            if adata.isbacked and not getattr(operation, "takes_backed", False):
+                # The operation writes into the AnnData; read the cells and genes it needs into memory.
+                adata = writable_copy(adata)
             adata = operation(adata)
         return adata
 
