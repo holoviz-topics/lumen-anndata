@@ -18,8 +18,9 @@ from lumen.agent import _graph
 from lumen.flowdash import COMPONENTS as LUMEN_COMPONENTS, SOURCE_ID, TABLE_ID
 from lumen.flowdash.nodes import bind_source, filtered_pipeline, table_pipeline
 from lumen.sources.duckdb import DuckDBSource
-from panel_flowdash import FlowDash
+from panel_flowdash import DashboardModel, FlowDash
 from panel_flowdash.agent import DashboardOps, FlowDashDeps
+from panel_flowdash.views import VEGALITE_ID, VIEW_COMPONENTS
 from pydantic_ai import ModelRetry
 
 from lumen_anndata.flowdash import (
@@ -84,7 +85,7 @@ def test_pipeline_adata_needs_an_anndata_source():
 @pytest.mark.parametrize("sticky", [True, False])
 def test_a_filtered_query_narrows_later_ones_only_when_sticky(adata, sticky):
     source = AnnDataSource(adata=adata.copy(), sticky_selection=sticky)
-    filtered_pipeline(table_pipeline(source, "obs"), "bulk_labels", ["Dendritic"]).data
+    source.get("obs", bulk_labels=["Dendritic"])
     assert len(source.get("obs")) == (240 if sticky else 700)
 
 
@@ -243,8 +244,27 @@ def test_starter_dashboard_colours_by_annotations_and_hides_the_plumbing(source)
         "source": "cell_map", "source_port": "selected_source",
         "target": "cells_per_group", "target_port": "source",
     } in dashboard["edges"]
-    shown = {t["instance_id"] for t in dashboard["tile_layout"] if t["visible"]}
+    assert {
+        "source": "cells_per_group", "source_port": "result",
+        "target": "cells_per_group_chart", "target_port": "data",
+    } in dashboard["edges"]
+    assert {
+        "source": "cells", "source_port": "pipeline",
+        "target": "cell_map", "target_port": "pipeline",
+    } in dashboard["edges"]
+    shown ={t["instance_id"] for t in dashboard["tile_layout"] if t["visible"]}
     assert shown == {"cell_map", "cells_per_group_chart"}
+    assert items["cells_per_group_chart"]["component_id"] == VEGALITE_ID
+
+
+def test_the_starter_dashboard_loads_with_the_map_fed_and_the_chart_holding_the_counts(source):
+    editor = FlowDash(components={**LUMEN_COMPONENTS, **COMPONENTS, **VIEW_COMPONENTS})
+    bind_source(editor, source, "data")
+    editor.load_model(DashboardModel.from_dict({**starter_dashboard(source), "dashboard_id": "s", "user_id": "u"}))
+    nodes = editor._component_instances
+    assert not editor._unresolved_edges
+    assert nodes["cell_map"].pipeline is not None
+    assert len(nodes["cells_per_group_chart"].data.data) > 0
 
 
 @pytest.fixture
