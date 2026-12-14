@@ -619,7 +619,12 @@ class EmbeddingFigureNode(AnnDataNode):
             return None
         # Saved at twice its resolution for high-DPI screens, as a Matplotlib pane does.
         data = self._png((EXPORT_WIDTH, EXPORT_WIDTH * 0.6), 110, "auto", scale=2, tight=True)
-        return pn.pane.PNG(data, sizing_mode="scale_width")
+        # Fills its tile or report block and shrinks the picture, at its aspect, to fit both ways:
+        # a grid of gene maps is about square, so at the block's width it would be too tall.
+        # A block image, as an inline one adds the line's descent below it and overflows.
+        return pn.pane.PNG(
+            data, sizing_mode="stretch_both", fixed_aspect=True, stylesheets=["img { display: block; }"],
+        )
 
     def _summary(self) -> str:
         genes = self._gene_list()
