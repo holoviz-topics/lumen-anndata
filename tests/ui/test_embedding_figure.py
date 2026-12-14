@@ -75,4 +75,5 @@ def test_a_category_map_fills_the_width_of_a_tall_block(page, cells):
     host, image = _serve(page, node._object, 800, 900)
 
     wait_until(lambda: _inside(_rendered(image), host.bounding_box()), page)
-    assert _rendered(image)["width"] == pytest.approx(host.bounding_box()["width"] - 20, abs=2)
+    side_margins = 2 * node._object.margin[1]
+    assert _rendered(image)["width"] == pytest.approx(host.bounding_box()["width"] - side_margins, abs=2)

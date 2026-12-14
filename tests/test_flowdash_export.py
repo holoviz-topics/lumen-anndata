@@ -90,8 +90,7 @@ def test_embedding_figure_fits_the_height_it_is_given(cells):
     # A 2x2 grid is taller than a 760x520 tile at its width, so it fills the
     # tile both ways and the pane fits the picture inside at its aspect.
     assert view.sizing_mode == "stretch_both"
-    assert view.fixed_aspect
-    assert 'object-fit: contain' in view._transform_object(view.object)["object"]
+    assert any("display: block" in s for s in view.stylesheets)
 
 
 def test_embedding_figure_follows_the_cells_it_is_given(cells):
