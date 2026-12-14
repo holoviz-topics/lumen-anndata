@@ -248,20 +248,23 @@ def test_starter_dashboard_colours_by_annotations_and_hides_the_plumbing(source)
         "source": "cells_per_group", "source_port": "result",
         "target": "cells_per_group_chart", "target_port": "data",
     } in dashboard["edges"]
-    shown = {t["instance_id"] for t in dashboard["tile_layout"] if t["visible"]}
+    assert {
+        "source": "cells", "source_port": "pipeline",
+        "target": "cell_map", "target_port": "pipeline",
+    } in dashboard["edges"]
+    shown ={t["instance_id"] for t in dashboard["tile_layout"] if t["visible"]}
     assert shown == {"cell_map", "cells_per_group_chart"}
     assert items["cells_per_group_chart"]["component_id"] == VEGALITE_ID
 
 
-def test_the_starter_dashboard_loads_with_its_chart_wired_to_the_counts(source):
+def test_the_starter_dashboard_loads_with_the_map_fed_and_the_chart_holding_the_counts(source):
     editor = FlowDash(components={**LUMEN_COMPONENTS, **COMPONENTS, **VIEW_COMPONENTS})
     bind_source(editor, source, "data")
     editor.load_model(DashboardModel.from_dict({**starter_dashboard(source), "dashboard_id": "s", "user_id": "u"}))
-    edges = editor.to_model().to_dict()["edges"]
-    assert {
-        "source": "cells_per_group", "source_port": "result",
-        "target": "cells_per_group_chart", "target_port": "data",
-    }.items() <= next(e for e in edges if e["target"] == "cells_per_group_chart").items()
+    nodes = editor._component_instances
+    assert not editor._unresolved_edges
+    assert nodes["cell_map"].pipeline is not None
+    assert len(nodes["cells_per_group_chart"].data.data) > 0
 
 
 @pytest.fixture
