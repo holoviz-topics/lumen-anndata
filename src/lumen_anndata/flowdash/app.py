@@ -97,7 +97,7 @@ def starter_dashboard(source: AnnDataSource, ref: str = "data") -> dict[str, Any
     ]
     edges = [
         {"source": "dataset", "source_port": "source", "target": "cells", "target_port": "source"},
-        {"source": "cells", "source_port": "pipeline", "target": "cell_map", "target_port": "pipeline"},
+        {"source": "cells", "source_port": "result", "target": "cell_map", "target_port": "pipeline"},
     ]
     tiles = [{"instance_id": "cell_map", "index": 0, "width": 100 if group is None else 62, "height": 560}]
     if group is not None:
@@ -130,8 +130,8 @@ def starter_dashboard(source: AnnDataSource, ref: str = "data") -> dict[str, Any
                 "target": "cells_per_group", "target_port": "source",
             },
             {
-                "source": "cells_per_group", "source_port": "pipeline",
-                "target": "cells_per_group_chart", "target_port": "pipeline",
+                "source": "cells_per_group", "source_port": "result",
+                "target": "cells_per_group_chart", "target_port": "data",
             },
         ]
         tiles.append({"instance_id": "cells_per_group_chart", "index": 1, "width": 38, "height": 560})
