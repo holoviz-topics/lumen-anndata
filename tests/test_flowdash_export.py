@@ -84,6 +84,15 @@ def test_embedding_figure_draws_genes_on_one_scale(cells):
     assert len(scales) == 1
 
 
+def test_embedding_figure_fits_the_height_it_is_given(cells):
+    node = EmbeddingFigureNode(pipeline=cells, genes=["CD79A", "NKG7", "LYZ", "CST3"], max_genes=4)
+    view = node._object
+    # A 2x2 grid is taller than a 760x520 tile at its width, so it fills the
+    # tile both ways and the pane fits the picture inside at its aspect.
+    assert view.sizing_mode == "stretch_both"
+    assert any("display: block" in s for s in view.stylesheets)
+
+
 def test_embedding_figure_follows_the_cells_it_is_given(cells):
     dendritic = filtered_pipeline(cells, "bulk_labels", ["Dendritic"])
     node = EmbeddingFigureNode(pipeline=dendritic, genes="CST3")
