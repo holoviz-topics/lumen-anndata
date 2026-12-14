@@ -17,6 +17,7 @@ from typing import (
 )
 
 import anndata as ad
+import narwhals as nw
 import numpy as np
 import pandas as pd
 import param
@@ -864,6 +865,19 @@ class AnnDataSource(DuckDBSource):
                 if table_name in self._component_registry and table_name not in self._materialized_tables:
                     self._ensure_table_materialized(table_name)
         return super().execute(sql_query, *args, **kwargs)
+
+    def fetch(self, sql_query: str, params: list | dict | None = None) -> Any:
+        """Fetch a query's rows; with a sticky selection, a query of obs or var narrows later ones."""
+        frame = super().fetch(sql_query, params)
+        if self.sticky_selection and (parsed := parse_one(sql_query)):
+            tables = {table.name for table in parsed.find_all(Table)}
+            column = {"obs": "obs_id", "var": "var_id"}.get(next(iter(tables)), None) if len(tables) == 1 else None
+            if column is not None:
+                ids = nw.from_native(frame, eager_only=True)
+                if column in ids.columns:
+                    selected = ids[column].unique().to_numpy()
+                    setattr(self, f"_{column[:3]}_ids_selected", selected)
+        return frame
 
     def create_sql_expr_source(
         self, tables: dict[str, str], materialize: bool = True, adata: AnnData | None = None, **kwargs

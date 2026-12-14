@@ -20,6 +20,7 @@ from lumen.flowdash.nodes import bind_source, filtered_pipeline, table_pipeline
 from lumen.sources.duckdb import DuckDBSource
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps, FlowDashDeps
+from panel_flowdash.views import VIEW_COMPONENTS
 from pydantic_ai import ModelRetry
 
 from lumen_anndata.flowdash import (
@@ -245,6 +246,7 @@ def test_starter_dashboard_colours_by_annotations_and_hides_the_plumbing(source)
     } in dashboard["edges"]
     shown = {t["instance_id"] for t in dashboard["tile_layout"] if t["visible"]}
     assert shown == {"cell_map", "cells_per_group_chart"}
+    assert items["cells_per_group_chart"]["component_id"] in VIEW_COMPONENTS
 
 
 @pytest.fixture

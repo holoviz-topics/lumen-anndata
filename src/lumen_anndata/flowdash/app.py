@@ -11,10 +11,9 @@ from unittest import mock
 
 import pandas as pd
 
-from lumen.flowdash.contracts import (
-    SOURCE_ID, SQL_ID, TABLE_ID, VIEW_ID,
-)
+from lumen.flowdash.contracts import SOURCE_ID, SQL_ID, TABLE_ID
 from panel_flowdash import DashboardModel, DashboardStore, resolve_identity
+from panel_flowdash.views import VEGALITE_ID
 
 from ..source import AnnDataSource
 from .nodes import MANIFOLD_MAP_ID, SELECTION_TABLE
@@ -115,7 +114,7 @@ def starter_dashboard(source: AnnDataSource, ref: str = "data") -> dict[str, Any
                 },
             },
             {
-                "instance_id": "cells_per_group_chart", "component_id": VIEW_ID, "x": 1140, "y": 60,
+                "instance_id": "cells_per_group_chart", "component_id": VEGALITE_ID, "x": 1140, "y": 60,
                 "config": {"spec": {
                     "mark": "bar",
                     "encoding": {

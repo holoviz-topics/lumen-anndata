@@ -78,7 +78,7 @@ def pipeline_adata(pipeline: Any) -> Any:
     adata = source.get(pipeline.table, return_type="anndata")
     sql = [t for t in pipeline.sql_transforms if not isinstance(t, SQLLimit)]
     transforms = [t for t in pipeline.transforms if not isinstance(t, Iloc)]
-    if not (sql or transforms or pipeline.filters or pipeline.pipeline is not None):
+    if not (sql or transforms or pipeline.filters or pipeline.predicates or pipeline.pipeline is not None):
         return adata
     rows = pipeline.clone(sql_transforms=sql, transforms=transforms).data
     if "obs_id" not in rows.columns:
