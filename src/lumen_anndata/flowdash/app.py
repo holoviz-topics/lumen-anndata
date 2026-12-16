@@ -14,7 +14,7 @@ import pandas as pd
 from lumen.flowdash.contracts import (
     SOURCE_ID, SQL_ID, TABLE_ID, VIEW_ID,
 )
-from panel_flowdash import DashboardModel, DashboardStore, resolve_identity
+from panel_flowdash import AssetModel, AssetStore, resolve_identity
 
 from ..source import AnnDataSource
 from .nodes import MANIFOLD_MAP_ID, SELECTION_TABLE
@@ -153,7 +153,7 @@ def starter_dashboard(source: AnnDataSource, ref: str = "data") -> dict[str, Any
     }
 
 
-def seed_starter(store: DashboardStore, source: AnnDataSource, owner: str, ref: str = "data") -> bool:
+def seed_starter(store: AssetStore, source: AnnDataSource, owner: str, ref: str = "data") -> bool:
     """
     Add the starter dashboard over ``source``, served as ``ref``. One the store
     has is kept, since it may have been edited, unless its source node names a
@@ -168,7 +168,7 @@ def seed_starter(store: DashboardStore, source: AnnDataSource, owner: str, ref: 
         if ref in refs:
             return False
     data = starter_dashboard(source, ref)
-    store.save_dashboard(DashboardModel.from_dict({**data, "dashboard_id": STARTER_ID, "user_id": owner}))
+    store.save_asset(AssetModel.from_dict({**data, "asset_id": STARTER_ID, "user_id": owner}))
     return True
 
 
@@ -207,7 +207,7 @@ def build_routes(
     sources = anndata_sources(data)
     if seed and sources:
         ref, first = next(iter(lumen_app.source_refs(sources).items()))
-        store = DashboardStore(str(Path(db_path) if db_path else Path.cwd() / "dashboards.db"))
+        store = AssetStore(str(Path(db_path) if db_path else Path.cwd() / "dashboards.db"))
         seed_starter(store, first, resolve_identity().user, ref)
     # Lumen builds the app, so it serves what lumen serve --flowdash does. As a component
     # library, lumen_anndata.flowdash gives the assistant and the Explore agent its tools.

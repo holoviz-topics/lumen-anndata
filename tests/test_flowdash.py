@@ -337,7 +337,7 @@ async def test_both_agents_get_the_anndata_tools_without_a_factory_of_their_own(
     session = app.agent_session
     assert session.explore_runner is not None
     for runner in session.runners:
-        (guarded,) = session.extensions.for_run(runner._surface, runner.agent)
+        (guarded,) = session.extensions.for_run(runner.deps.profile, runner.agent)
         toolset = getattr(guarded, "wrapped", guarded)
         names = {name for child in toolset.toolsets for name in getattr(child, "tools", {})}
         assert {"describe_cells", "add_manifold_map", "add_selection_sql"} <= names
